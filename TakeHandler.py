@@ -778,7 +778,7 @@ class NamingToast(QWidget):
             button_pos = button.mapToGlobal(button.rect().topLeft())
             # Position toast at the very left edge of window, at button level
             parent_left = self.parent_window.mapToGlobal(self.parent_window.rect().topLeft()).x()
-            self.move(parent_left, button_pos.y() - 5)
+            self.move(parent_left + 5, button_pos.y() - 5)
         else:
             # Fallback: position at bottom left of parent window
             parent_pos = self.parent_window.mapToGlobal(self.parent_window.rect().bottomLeft())
@@ -1032,211 +1032,6 @@ class TakeHandlerWindow(QMainWindow):
         toast = NamingToast(self, original_name, processed_name)
         toast.show()
     
-    def reorder_takes(self, source_row, target_row):
-        """Reorder takes using the MotionBuilder plug system to match Navigator's order with our UI."""
-        try:
-            if source_row == target_row:
-                return
-                
-            system = FBSystem()
-            scene = system.Scene
-            
-            # DEBUG: Print UI order before move
-            print(f"\n=== REORDER DEBUG START ===")
-            print(f"UI Move: row {source_row} -> row {target_row}")
-            print("UI Take Order BEFORE move:")
-            for i in range(self.take_list.count()):
-                item = self.take_list.item(i)
-                if item and not item.isHidden():
-                    print(f"  UI[{i}]: {item.take_name}")
-            
-            # DEBUG: Print native order before move
-            print("Native Take Order BEFORE move:")
-            for i in range(len(scene.Takes)):
-                take = scene.Takes[i]
-                print(f"  Native[{i}]: {strip_prefix(take.Name)}")
-            
-            # Get the take names from UI positions (handles hidden takes correctly)
-            source_item = self.take_list.item(source_row)
-            target_item = self.take_list.item(target_row)
-            
-            if not source_item or not target_item:
-                print("ERROR: Could not get source or target items")
-                return
-                
-            source_take_name = source_item.take_name
-            target_take_name = target_item.take_name
-            print(f"Moving: '{source_take_name}' to position of '{target_take_name}'")
-            
-            # Find the actual scene positions for these takes
-            source_scene_pos = -1
-            target_scene_pos = -1
-            source_take = None
-            target_take = None
-            
-            for i in range(len(scene.Takes)):
-                take = scene.Takes[i]
-                take_name_clean = strip_prefix(take.Name)
-                if take_name_clean == source_take_name:
-                    source_scene_pos = i
-                    source_take = take
-                elif take_name_clean == target_take_name:
-                    target_scene_pos = i
-                    target_take = take
-                    
-            if source_scene_pos == -1 or target_scene_pos == -1 or not source_take:
-                print(f"ERROR: Could not find takes in scene. Source pos: {source_scene_pos}, Target pos: {target_scene_pos}")
-                return
-            
-            print(f"Scene positions: source at [{source_scene_pos}], target at [{target_scene_pos}]")
-            
-            # Remember the current take
-            current_take = system.CurrentTake
-            
-            # Get the Takes List from the first take's destination
-            first_take = scene.Takes[0]
-            takes_list = first_take.GetDst(1)  # This is the Takes List folder
-            
-            # Find the Source ID (current position of our take in the takes list)
-            src_id = -1
-            for i in range(takes_list.GetSrcCount()):
-                src = takes_list.GetSrc(i)
-                if src == source_take:
-                    src_id = i
-                    break
-            
-            if src_id == -1:
-                print("ERROR: Could not find take in the takes list sources")
-                raise Exception("Could not find take in the takes list sources")
-            
-            # Calculate the destination ID using the target take's scene position
-            dst_id = target_scene_pos
-            print(f"MoveSrcAt: moving from source_id[{src_id}] to dest_id[{dst_id}]")
-            
-            # Now use MoveSrcAt as recommended
-            takes_list.MoveSrcAt(src_id, dst_id)
-            
-            # Update the scene
-            scene.Evaluate()
-            
-            # DEBUG: Print native order after move
-            print("Native Take Order AFTER move:")
-            for i in range(len(scene.Takes)):
-                take = scene.Takes[i]
-                print(f"  Native[{i}]: {strip_prefix(take.Name)}")
-            
-            # Restore the current take
-            system.CurrentTake = current_take
-            
-            self.update_take_list()
-            
-        except Exception as e:
-            print(f"ERROR in reorder_takes: {e}")
-            pass  # Error reordering takes
-            QMessageBox.warning(self, "Error", f"Failed to reorder takes: {e}")
-            self.update_take_list()
-    
-    def reorder_takes_by_name(self, source_take_name, target_take_name):
-        """Reorder takes using take names instead of UI positions."""
-        try:
-            if not source_take_name or not target_take_name or source_take_name == target_take_name:
-                return
-                
-            system = FBSystem()
-            scene = system.Scene
-            
-            
-            # Find the actual scene positions for these takes
-            source_scene_pos = -1
-            target_scene_pos = -1
-            source_take = None
-            target_take = None
-            
-            for i in range(len(scene.Takes)):
-                take = scene.Takes[i]
-                take_name_clean = strip_prefix(take.Name)
-                if take_name_clean == source_take_name:
-                    source_scene_pos = i
-                    source_take = take
-                elif take_name_clean == target_take_name:
-                    target_scene_pos = i
-                    target_take = take
-                    
-            if source_scene_pos == -1 or target_scene_pos == -1 or not source_take:
-                print(f"ERROR: Could not find takes in scene. Source pos: {source_scene_pos}, Target pos: {target_scene_pos}")
-                return
-            
-            # Remember the current take
-            current_take = system.CurrentTake
-            
-            # Get the Takes List from the first take's destination
-            first_take = scene.Takes[0]
-            takes_list = first_take.GetDst(1)  # This is the Takes List folder
-            
-            # Find the Source ID (current position of our take in the takes list)
-            src_id = -1
-            for i in range(takes_list.GetSrcCount()):
-                src = takes_list.GetSrc(i)
-                if src == source_take:
-                    src_id = i
-                    break
-            
-            if src_id == -1:
-                print("ERROR: Could not find take in the takes list sources")
-                # Try alternative approach - look for it by name
-                for i in range(takes_list.GetSrcCount()):
-                    src = takes_list.GetSrc(i)
-                    if hasattr(src, 'Name') and strip_prefix(src.Name) == source_take_name:
-                        src_id = i
-                        break
-                
-                if src_id == -1:
-                    raise Exception("Could not find take in the takes list sources")
-            
-            # Find where the target take is in the takes list
-            target_id = -1
-            for i in range(takes_list.GetSrcCount()):
-                src = takes_list.GetSrc(i)
-                if src == target_take:
-                    target_id = i
-                    break
-            
-            if target_id == -1:
-                # Try by name
-                for i in range(takes_list.GetSrcCount()):
-                    src = takes_list.GetSrc(i)
-                    if hasattr(src, 'Name') and strip_prefix(src.Name) == target_take_name:
-                        target_id = i
-                        break
-                        
-                if target_id == -1:
-                    raise Exception("Could not find target take in the takes list sources")
-            
-            # Calculate final target position accounting for direction of movement
-            # When moving down, we need to account for the source take being removed first
-            if src_id < target_scene_pos:
-                # Moving down: target position shifts down by 1 when source is removed
-                final_target_id = target_scene_pos  # target_scene_pos + 1 - 1
-            else:
-                # Moving up: target position stays the same
-                final_target_id = target_scene_pos + 1
-            
-            # Ensure we don't exceed bounds
-            if final_target_id > takes_list.GetSrcCount():
-                final_target_id = takes_list.GetSrcCount()
-            takes_list.MoveSrcAt(src_id, final_target_id)
-            
-            # Update the scene
-            scene.Evaluate()
-            
-            # Restore the current take
-            system.CurrentTake = current_take
-            
-        except Exception as e:
-            print(f"ERROR in reorder_takes_by_name: {e}")
-            pass  # Error reordering takes
-            QMessageBox.warning(self, "Error", f"Failed to reorder takes: {e}")
-    
     def move_multiple_takes(self, take_names, target_take_name):
         """Move multiple takes as a group to a new position."""
         try:
@@ -1332,9 +1127,11 @@ class TakeHandlerWindow(QMainWindow):
         
         # Show confirmation popup
         if len(selected_items) > 1:
-            count_text = f"{len(selected_items)} selected takes"
+            selected_take_count = sum(1 for item in selected_items if not getattr(item, 'is_group', False))
+            count_text = f"{selected_take_count} selected takes"
         else:
-            total_takes = len(system.Scene.Takes)
+            total_takes = sum(1 for i in range(len(system.Scene.Takes))
+                              if not is_group_take(strip_prefix(system.Scene.Takes[i].Name)))
             count_text = f"all {total_takes} takes"
         
         result = QMessageBox.question(
@@ -1596,28 +1393,6 @@ class TakeHandlerWindow(QMainWindow):
                 self.update_take_list()
             except Exception as e:
                 QMessageBox.warning(self, "Error", f"Failed to create group: {e}")
-    
-    def _open_takes_renamer(self):
-        try:
-            script_path = r"C:\Program Files\Autodesk\MotionBuilder 2025\bin\config\PythonCustomScripts\TakeRenamer.py"
-            if os.path.exists(script_path):
-                namespace = {
-                    'QtWidgets': PySide6.QtWidgets,
-                    'QtCore': PySide6.QtCore, 
-                    'QtGui': PySide6.QtGui,
-                    'FBSystem': FBSystem,
-                    'FBApplication': FBApplication
-                }
-                namespace.update(globals())
-                with open(script_path, 'r') as script_file:
-                    script_code = script_file.read()
-                    exec(script_code, namespace)
-            else:
-                QMessageBox.warning(self, "Error", f"Script not found: {script_path}")
-        except Exception as e:
-            QMessageBox.warning(self, "Error", f"Failed to run Takes Renamer: {e}")
-            import traceback
-            traceback.print_exc()
     
     def _get_take_data(self, take_name):
         """Using the stripped name as key."""
@@ -2453,27 +2228,24 @@ class TakeHandlerWindow(QMainWindow):
         # If the last group is collapsed, create a new group + take
         if last_group_collapsed:
             # Create a new group take
-            group_base_name = "Group"
             group_num = 1
-            
+
             # Get all existing take names to avoid duplicates
             all_take_names = [strip_prefix(system.Scene.Takes[i].Name) for i in range(len(system.Scene.Takes))]
-            
+
             # Find an available group name
-            while True:
-                group_name = f"{group_base_name}{group_num:02d}"
-                if group_name not in all_take_names:
-                    break
+            full_group_name = "== AUTO GROUP =="
+            while full_group_name in all_take_names:
+                full_group_name = f"== AUTO GROUP {group_num:02d} =="
                 group_num += 1
-            
+
             try:
-                # Create the new group take with == prefix
-                full_group_name = f"== {group_name}"
+                # Create the new group take
                 group_take = FBTake(full_group_name)
                 system.Scene.Takes.append(group_take)
-                
+
                 # Mark the new group as expanded
-                self.expanded_groups[group_name] = True
+                self.expanded_groups[full_group_name] = True
                 
                 # Now create a regular take
                 take_base_name = "Take"
@@ -2729,45 +2501,6 @@ class TakeHandlerWindow(QMainWindow):
                 self.take_list.editItem(item)
                 break
     
-    def _rename_take(self, take_name):
-        """Legacy dialog-based rename method (kept for reference or multi-selection)"""
-        system = FBSystem()
-        take_to_rename = None
-        for i in range(len(system.Scene.Takes)):
-            take = system.Scene.Takes[i]
-            if strip_prefix(take.Name) == take_name:
-                take_to_rename = take
-                break
-        if take_to_rename:
-            new_name, ok = QInputDialog.getText(self, "Rename Take", "Enter new take name:", QLineEdit.Normal, take_name)
-            if ok and new_name.strip():
-                try:
-                    # Preserve group prefix if needed
-                    is_group = is_group_take(take_name)
-                    new_name_with_prefix = new_name.strip()
-                    if is_group:
-                        if take_name.startswith('=='):
-                            new_name_with_prefix = f"== {new_name.strip()}"
-                        elif take_name.startswith('--'):
-                            new_name_with_prefix = f"-- {new_name.strip()}"
-                    
-                    if take_name in self.take_data:
-                        self.take_data[new_name_with_prefix] = self.take_data[take_name]
-                        del self.take_data[take_name]
-                    
-                    # Apply naming convention to the new name
-                    processed_name = apply_naming_convention(new_name)
-                    take_to_rename.Name = processed_name
-                    self._save_config()
-                    # Preserve scroll position using deferred restoration
-                    scrollbar = self.take_list.verticalScrollBar()
-                    scroll_value = scrollbar.value()
-                    self.update_take_list()
-                    # Use QTimer to restore scroll position after UI update completes
-                    QTimer.singleShot(10, lambda: scrollbar.setValue(scroll_value))
-                except Exception as e:
-                    QMessageBox.warning(self, "Error", f"Failed to rename take: {e}")
-    
     def _toggle_unfinished_marker(self, take_name):
         """Toggle the [X] unfinished marker on a take name."""
         system = FBSystem()
@@ -2808,6 +2541,14 @@ class TakeHandlerWindow(QMainWindow):
         except Exception as e:
             QMessageBox.warning(self, "Error", f"Failed to toggle unfinished marker: {e}")
     
+    def _group_has_children(self, group_name):
+        """Return True if any visible list item belongs to this group."""
+        for i in range(self.take_list.count()):
+            item = self.take_list.item(i)
+            if item and getattr(item, 'parent_group', None) == group_name:
+                return True
+        return False
+
     def update_current_take_only(self):
         """Fast update method that only updates the current take highlighting."""
         system = FBSystem()
@@ -2904,7 +2645,7 @@ class TakeHandlerWindow(QMainWindow):
         
         # Check if the click was in the toggle area
         mouse_pos = self.take_list.mapFromGlobal(QCursor.pos())
-        if toggle_rect.contains(mouse_pos):
+        if toggle_rect.contains(mouse_pos) and self._group_has_children(item.take_name):
             # Check if Shift or Ctrl is pressed for all-groups toggle
             modifiers = QApplication.keyboardModifiers()
             shift_pressed = modifiers & Qt.ShiftModifier
@@ -2956,8 +2697,10 @@ class TakeHandlerWindow(QMainWindow):
         if not item:
             return
             
-        # If this is a group item, toggle its expanded state
+        # If this is a group item, toggle its expanded state (only if it has children)
         if item.is_group:
+            if not self._group_has_children(item.take_name):
+                return
             group_name = item.take_name
             self.expanded_groups[group_name] = not self.expanded_groups.get(group_name, True)
             
@@ -3027,34 +2770,37 @@ class TakeListDelegate(QStyledItemDelegate):
         
         # Draw minimalistic expand/collapse indicator for group takes
         if is_group:
-            expanded = self.window.expanded_groups.get(item.take_name, True)
-            
-            # Save original font
-            original_font = painter.font()
-            
-            # Set text color to white
-            if option.state & QStyle.State_Selected:
-                painter.setPen(option.palette.highlightedText().color())
-            else:
-                painter.setPen(Qt.white)
-            
-            # Use small arrow symbols as indicators, positioned at the left edge with no padding
-            indicator_rect = QRect(option.rect.left() + 0, option.rect.top(), 16, option.rect.height())
-            
-            if expanded:
-                # Down arrow for expanded - make it smaller
-                smaller_font = QFont(original_font)
-                smaller_font.setPointSizeF(original_font.pointSizeF() * 0.6)  # Make down arrow 60% of normal size
-                painter.setFont(smaller_font)
-                painter.drawText(indicator_rect, Qt.AlignCenter, "▼")
-            else:
-                # Right arrow for collapsed - keep current size
-                painter.drawText(indicator_rect, Qt.AlignCenter, "▶")
-            
-            # Restore original font for text
-            painter.setFont(original_font)
-            
-            offset = 18  # Space for the indicator
+            has_children = self.window._group_has_children(item.take_name)
+
+            if has_children:
+                expanded = self.window.expanded_groups.get(item.take_name, True)
+
+                # Save original font
+                original_font = painter.font()
+
+                # Set text color to white
+                if option.state & QStyle.State_Selected:
+                    painter.setPen(option.palette.highlightedText().color())
+                else:
+                    painter.setPen(Qt.white)
+
+                # Use small arrow symbols as indicators, positioned at the left edge with no padding
+                indicator_rect = QRect(option.rect.left() + 0, option.rect.top(), 16, option.rect.height())
+
+                if expanded:
+                    # Down arrow for expanded - make it smaller
+                    smaller_font = QFont(original_font)
+                    smaller_font.setPointSizeF(original_font.pointSizeF() * 0.6)  # Make down arrow 60% of normal size
+                    painter.setFont(smaller_font)
+                    painter.drawText(indicator_rect, Qt.AlignCenter, "▼")
+                else:
+                    # Right arrow for collapsed - keep current size
+                    painter.drawText(indicator_rect, Qt.AlignCenter, "▶")
+
+                # Restore original font for text
+                painter.setFont(original_font)
+
+            offset = 18  # Space for the indicator (kept for consistent text alignment)
         
         # Draw color tag for non-group items only - now on the far right
         right_margin = 16  # Fixed right margin for text
@@ -3287,12 +3033,7 @@ class TakeHandlerSettings(QDialog):
         self.tags_list_widget.setLayout(self.tags_list_layout)
         
         container_layout.addWidget(self.tags_list_widget)
-        
-        # Create Tag button at bottom
-        create_tag_button = QPushButton("Create Tag")
-        create_tag_button.clicked.connect(self.create_new_tag)
-        container_layout.addWidget(create_tag_button)
-        
+
         self.tags_container.setLayout(container_layout)
         self.tags_container.setVisible(False)  # Hidden by default
         
@@ -3328,8 +3069,8 @@ class TakeHandlerSettings(QDialog):
     def populate_existing_tags(self):
         """Populate the tags list with existing tags"""
         # Get existing tags from the parent take handler
-        if hasattr(self.parent(), '_get_existing_tags'):
-            existing_tags = self.parent()._get_existing_tags()
+        if hasattr(self.parent(), '_get_all_tags'):
+            existing_tags = self.parent()._get_all_tags()
             
             # Clear existing widgets
             while self.tags_list_layout.count():
@@ -3363,16 +3104,6 @@ class TakeHandlerSettings(QDialog):
         tag_widget.setLayout(tag_layout)
         self.tags_list_layout.addWidget(tag_widget)
     
-    def create_new_tag(self):
-        """Create a new tag using the TagDialog"""
-        dialog = TagDialog(self)
-        if dialog.exec_() == QDialog.Accepted:
-            tag_name, tag_color = dialog.get_values()
-            if tag_name:
-                # Refresh the tags list
-                self.populate_existing_tags()
-                QMessageBox.information(self, "Tag Created", f"Tag '{tag_name}' has been created.")
-    
     def edit_tag(self, tag_name):
         """Edit an existing tag using the TagDialog"""
         # Find the existing tag's color from the parent's take data
@@ -3383,7 +3114,7 @@ class TakeHandlerSettings(QDialog):
                     existing_color = data.get('color')
                     break
         
-        dialog = TagDialog(self, existing_tag=tag_name, existing_color=existing_color)
+        dialog = TagDialog("Edit Tag", current_tag=tag_name, current_color=existing_color, parent=self)
         if dialog.exec_() == QDialog.Accepted:
             new_tag_name, new_tag_color = dialog.get_values()
             if new_tag_name and new_tag_name != tag_name:
@@ -3744,10 +3475,8 @@ class TakeHandlerSettings(QDialog):
                     new_name = prefix + new_name
                 
                 if original_name != new_name:
-                    # Apply naming convention to the new name
-                    processed_name = apply_naming_convention(new_name)
-                    take.Name = processed_name
-                    renamed_takes.append((original_name, processed_name))
+                    take.Name = new_name
+                    renamed_takes.append((original_name, new_name))
             
             # Show results if any takes were renamed
             if renamed_takes:
