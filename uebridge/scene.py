@@ -193,7 +193,8 @@ def _fcurves(prop) -> list:
 
 
 def snapshot() -> dict:
-    """Scene state for tests and debug checks: takes, characters, constraints, selection, user properties, curve hashes.
+    """Scene state for tests and debug checks: takes, characters, constraints, selection, user properties, curve hashes,
+    local pose of every marker and null at each take's start ("poses").
     Hashes keys on every layer of every take. Restores current take, layer and time."""
     sysm = FBSystem()
     scene = sysm.Scene
@@ -210,6 +211,10 @@ def snapshot() -> dict:
     h["user_props"] = {m.LongName: sorted(p.Name for p in m.PropertyList if p.IsUserProperty())
                        for m in models if is_joint(m)}
     curves = {}
+    poses = {}
+    pc = FBPlayerControl()
+    vec = FBVector3d()
+    controls = [m for m in models if isinstance(m, (FBModelMarker, FBModelNull))]
     for t in scene.Takes:
         sysm.CurrentTake = t
         cur_layer = t.GetCurrentLayer()
@@ -225,11 +230,21 @@ def snapshot() -> dict:
                         s = ";".join("%d:%.5f" % (k.Time.Get(), k.Value) for k in fc.Keys)
                         curves["%s|%d|%s|%s|%d" % (t.Name, li, m.LongName, p.Name, i)] = hashlib.md5(s.encode()).hexdigest()
         t.SetCurrentLayer(cur_layer)
+        # What the owner SEES on his controls at the take's start: catches values carried over between takes.
+        pc.Goto(frame_time(take_span(t)[0]))
+        scene.Evaluate()
+        for m in controls:
+            m.GetVector(vec, FBModelTransformationType.kModelTranslation, False)
+            tr = tuple(round(vec[i], 4) + 0.0 for i in range(3))
+            m.GetVector(vec, FBModelTransformationType.kModelRotation, False)
+            ro = tuple(round(vec[i], 4) + 0.0 for i in range(3))
+            poses["%s|%s" % (t.Name, m.LongName)] = tr + ro
     if cur is not None:
         sysm.CurrentTake = cur
     FBPlayerControl().Goto(saved_time)
     scene.Evaluate()
     h["curves"] = curves
+    h["poses"] = poses
     h["file"] = FBApplication().FBXFileName
     return h
 
@@ -238,7 +253,7 @@ def diff_snapshots(a: dict, b: dict) -> dict:
     """{} when identical; otherwise {key: (a, b)} and for curves the first 20 changed keys."""
     d = {}
     for k in sorted(set(a) | set(b)):
-        if k in ("curves", "user_props"):
+        if k in ("curves", "user_props", "poses"):
             continue
         if a.get(k) != b.get(k):
             d[k] = (a.get(k), b.get(k))
@@ -250,4 +265,8 @@ def diff_snapshots(a: dict, b: dict) -> dict:
     changed = sorted(k for k in set(ca) | set(cb) if ca.get(k) != cb.get(k))
     if changed:
         d["curves_changed"] = {"count": len(changed), "first": changed[:20]}
+    pa, pb = a.get("poses", {}), b.get("poses", {})
+    moved = sorted(k for k in set(pa) | set(pb) if pa.get(k) != pb.get(k))
+    if moved:
+        d["poses_changed"] = {"count": len(moved), "first": [(k, pa.get(k), pb.get(k)) for k in moved[:20]]}
     return d
