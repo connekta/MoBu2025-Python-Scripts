@@ -178,6 +178,32 @@ def _zero_local(m) -> None:
     m.SetVector(FBVector3d(0, 0, 0), FBModelTransformationType.kModelRotation, False)
 
 
+_PIVOT_PROPS = ("RotationPivot", "RotationOffset", "ScalingPivot", "ScalingOffset")
+
+
+def _place_camera(cam) -> None:
+    # CRITICAL: a camera parented under a control that was not evaluated yet gets rotation / scaling pivots and sits
+    # elsewhere with Lcl Translation 0 (run: 92 cm behind and below camera_CTRL in the rig file). Zero them first.
+    for name in _PIVOT_PROPS:
+        p = cam.PropertyList.Find(name)
+        if p is not None:
+            p.Data = FBVector3d(0, 0, 0)
+    cam.SetVector(FBVector3d(0, 0, 0), FBModelTransformationType.kModelTranslation, False)
+    cam.SetVector(FBVector3d(*CAMERA_LOCAL_ROT), FBModelTransformationType.kModelRotation, False)
+
+
+def _camera_misplaced(cam, ctrl, tol_cm: float = 1e-3) -> bool:
+    """True when the camera is not at its control or not turned by CAMERA_LOCAL_ROT (after a real re-evaluation)."""
+    frame = FBSystem().LocalTime.GetFrame()
+    sc.preroll(frame)
+    FBPlayerControl().Goto(sc.frame_time(frame))
+    FBSystem().Scene.Evaluate()
+    a, b = cm.trans_of(_global(cam)), cm.trans_of(_global(ctrl))
+    if max(abs(x - y) for x, y in zip(a, b)) > tol_cm:
+        return True
+    return max(abs(x - y) for x, y in zip(list(cam.Rotation), CAMERA_LOCAL_ROT)) > 1e-3
+
+
 def property_names(cam_cfg: dict) -> List[str]:
     return list(cam_cfg.get("gates", [])) + list(cam_cfg.get("extra", []))
 
@@ -277,8 +303,8 @@ def ensure_camera_rig(cam_cfg: dict, character=None) -> Dict[str, list]:
     cam = _find_model(n["camera"], FBCamera)
     if cam is None:
         cam = _new_model(FBCamera, n["camera"], ctrl)
-        cam.SetVector(FBVector3d(0, 0, 0), FBModelTransformationType.kModelTranslation, False)
-        cam.SetVector(FBVector3d(*CAMERA_LOCAL_ROT), FBModelTransformationType.kModelRotation, False)
+        scene.Evaluate()
+        _place_camera(cam)
         for attr, val in _camera_settings(cam_cfg):
             setattr(cam, attr, val)
         note("created", n["camera"])
@@ -287,6 +313,9 @@ def ensure_camera_rig(cam_cfg: dict, character=None) -> Dict[str, list]:
         for attr, val in _camera_settings(cam_cfg):
             if attr in changed:
                 setattr(cam, attr, val)
+        if _camera_misplaced(cam, ctrl):
+            _place_camera(cam)
+            changed.append("placement")
         note("updated" if changed else "unchanged", n["camera"] + (" (%s)" % ", ".join(changed) if changed else ""))
 
     ext = _find_extension(ch)
@@ -304,6 +333,10 @@ def ensure_camera_rig(cam_cfg: dict, character=None) -> Dict[str, list]:
     else:
         note("unchanged", "extension:" + EXTENSION)
     scene.Evaluate()
+    if _camera_misplaced(cam, ctrl):
+        _place_camera(cam)
+        if _camera_misplaced(cam, ctrl):
+            raise BridgeError("%s does not sit on %s after the build" % (n["camera"], n["ctrl"]))
     return rep
 
 
@@ -377,6 +410,7 @@ def curves_for_export(take_name: str, joints: list, start: int, stop: int, famil
         sysm.CurrentTake = take
         found = {nm: ctrl.PropertyList.Find(nm) for nm in names}
         m = FBMatrix()
+        sc.preroll(start)
         for f in range(int(start), int(stop) + 1):
             pc.Goto(sc.frame_time(f))
             sysm.Scene.Evaluate()

@@ -131,8 +131,11 @@ def _default_curve_provider(cfg: dict) -> Optional[Callable]:
 
 
 def _history_entry(job: BridgeJob, res: ExportResult) -> dict:
-    return {"utc": pj.utc_now(), "ok": bool(res.ok), "fbx": job.fbx, "frames": res.frame_count or (job.stop - job.start + 1),
-            "seconds": round(res.seconds, 3), "error": None if res.ok else (res.error or "failed")}
+    entry = {"utc": pj.utc_now(), "ok": bool(res.ok), "fbx": job.fbx, "frames": res.frame_count or (job.stop - job.start + 1),
+             "seconds": round(res.seconds, 3), "error": None if res.ok else (res.error or "failed")}
+    if res.warnings:
+        entry["warnings"] = list(res.warnings)
+    return entry
 
 
 def _reject(path: str) -> str:

@@ -408,6 +408,8 @@ class BridgeModel:
                     text = "%s   ok   %.2f s   %d frames" % (job.take.name, r.seconds, r.frame_count)
                     if job.verify_message:
                         text += "   " + job.verify_message
+                    if r.warnings:
+                        text += "   WARNING: " + "; ".join(r.warnings)
                 else:
                     text = "%s   FAILED: %s" % (job.take.name, (r.error or "failed").strip())
                 lines.append(ResultLine(job.take.name, bool(r.ok), text, job.fbx))

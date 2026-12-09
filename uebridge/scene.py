@@ -171,6 +171,7 @@ def sample_globals(models, frames) -> dict:
     out = {m.LongName: [] for m in models}
     mat = FBMatrix()
     try:
+        preroll(frames[0] if frames else 0)
         for f in frames:
             pc.Goto(frame_time(f))
             sysm.Scene.Evaluate()
@@ -183,6 +184,13 @@ def sample_globals(models, frames) -> dict:
     return out
 
 
+def preroll(first_frame: int) -> None:
+    """CRITICAL: the first Evaluate after a take switch or a key edit can return the previous state (run: a camera
+    sampled at the take's first frame read the other take's value). Evaluate one other frame first."""
+    FBPlayerControl().Goto(frame_time(int(first_frame) + 1))
+    FBSystem().Scene.Evaluate()
+
+
 # MARK: Snapshot
 
 def _fcurves(prop) -> list:
@@ -193,9 +201,12 @@ def _fcurves(prop) -> list:
 
 
 def snapshot() -> dict:
-    """Scene state for tests and debug checks: takes, characters, constraints, selection, user properties, curve hashes,
-    local pose of every marker and null at each take's start ("poses").
-    Hashes keys on every layer of every take. Restores current take, layer and time."""
+    """Scene state for tests and debug checks: takes, characters, constraints, selection, user properties, curve hashes
+    of the BASE layer, local pose of every marker and null at each take's start, middle and end ("poses").
+    Restores current take, layer and time.
+    CRITICAL: never read a curve (FCurve, Nodes[i], KeyCount) on a non-base layer: the read CREATES an empty curve there,
+    which changes what the take evaluates to and is saved with the scene (run: the next plot of a 4-layer take wrote NaN
+    on 112 joints, also after save + reopen). The upper layers are covered by "poses"."""
     sysm = FBSystem()
     scene = sysm.Scene
     cur = sysm.CurrentTake
@@ -218,8 +229,9 @@ def snapshot() -> dict:
     for t in scene.Takes:
         sysm.CurrentTake = t
         cur_layer = t.GetCurrentLayer()
-        for li in range(t.GetLayerCount()):
-            t.SetCurrentLayer(li)
+        for li in (0,):
+            if cur_layer != 0:
+                t.SetCurrentLayer(0)
             for m in models:
                 for p in m.PropertyList:
                     if not (p.IsAnimatable() and p.IsAnimated()):
@@ -229,16 +241,22 @@ def snapshot() -> dict:
                             continue
                         s = ";".join("%d:%.5f" % (k.Time.Get(), k.Value) for k in fc.Keys)
                         curves["%s|%d|%s|%s|%d" % (t.Name, li, m.LongName, p.Name, i)] = hashlib.md5(s.encode()).hexdigest()
-        t.SetCurrentLayer(cur_layer)
-        # What the owner SEES on his controls at the take's start: catches values carried over between takes.
-        pc.Goto(frame_time(take_span(t)[0]))
-        scene.Evaluate()
-        for m in controls:
-            m.GetVector(vec, FBModelTransformationType.kModelTranslation, False)
-            tr = tuple(round(vec[i], 4) + 0.0 for i in range(3))
-            m.GetVector(vec, FBModelTransformationType.kModelRotation, False)
-            ro = tuple(round(vec[i], 4) + 0.0 for i in range(3))
-            poses["%s|%s" % (t.Name, m.LongName)] = tr + ro
+        if cur_layer != 0:
+            t.SetCurrentLayer(cur_layer)
+        # What the owner SEES on his controls (all layers together): catches values carried over between takes
+        # and any change on an upper layer.
+        first, last = take_span(t)
+        preroll(first)
+        for f in sorted({first, (first + last) // 2, last}):
+            pc.Goto(frame_time(f))
+            scene.Evaluate()
+            for m in controls:
+                m.GetVector(vec, FBModelTransformationType.kModelTranslation, False)
+                tr = tuple(round(vec[i], 4) + 0.0 for i in range(3))
+                m.GetVector(vec, FBModelTransformationType.kModelRotation, False)
+                ro = tuple(round(vec[i], 4) + 0.0 for i in range(3))
+                key = "%s|%s" % (t.Name, m.LongName)
+                poses[key] = poses.get(key, ()) + tr + ro
     if cur is not None:
         sysm.CurrentTake = cur
     FBPlayerControl().Goto(saved_time)

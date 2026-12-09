@@ -1002,6 +1002,8 @@ def make_twin(take_name: str, cfg: dict) -> tuple:
     if hdr_idx is None:
         h = FBTake(header)
         sysm.Scene.Takes.append(h)
+        while h.GetLayerCount() > 1:  # a take made by script carries an extra empty layer
+            h.RemoveLayer(h.GetLayerCount() - 1)
         sysm.CurrentTake = copy
         msgs.append("header '%s' created" % header)
         names = [t.Name for t in sysm.Scene.Takes]
