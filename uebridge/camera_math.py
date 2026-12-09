@@ -1,0 +1,266 @@
+"""First-person camera maths (pure Python, no pyfbsdk): camera control relative to the character <-> the game's curves.
+
+Conventions used in this module:
+- A "matrix" is a nested list in COLUMN-vector form: M[row][col], v_world = M . v_local. The columns of the 3x3 part are the
+  local axes expressed in the parent/world frame, the 4th column is the translation.
+- An "fb list" is the 16 floats of a MotionBuilder FBMatrix as `scene.matrix_to_list` returns them.
+  CRITICAL: run-measured (tests/test_camera.py new:FBMatrixLayout): fb[4*c + r] == M[r][c], i.e. fb[0:3] is the local X axis
+  in world, fb[4:7] Y, fb[8:11] Z, fb[12:15] the translation.
+- MotionBuilder is right-handed Y-up; the character faces +Z, its left is +X. The game (Unreal) is left-handed:
+  X forward, Y right, Z up, so (x, y, z)_game = (z, -x, y)_mobu.
+- Unreal FRotator / matrix formulas are copied from the engine source (cited below); they were READ, not run in Unreal.
+"""
+import math
+from typing import Dict, List, Optional, Sequence
+
+CHANNELS = ("x", "y", "z", "pitch", "yaw", "roll")
+
+# MARK: Small linear algebra
+
+Mat = List[List[float]]
+
+
+def identity(n: int = 4) -> Mat:
+    return [[1.0 if r == c else 0.0 for c in range(n)] for r in range(n)]
+
+
+def mat_mul(a: Mat, b: Mat) -> Mat:
+    n, m, k = len(a), len(b[0]), len(b)
+    return [[sum(a[r][i] * b[i][c] for i in range(k)) for c in range(m)] for r in range(n)]
+
+
+def transpose(a: Mat) -> Mat:
+    return [list(row) for row in zip(*a)]
+
+
+def mat_vec(a: Mat, v: Sequence[float]) -> List[float]:
+    return [sum(a[r][i] * v[i] for i in range(len(v))) for r in range(len(a))]
+
+
+def _orthonormalize(r: Mat) -> Mat:
+    """Gram-Schmidt on the columns (X, then Y, Z = X x Y); removes scale and float drift."""
+    x = [r[0][0], r[1][0], r[2][0]]
+    y = [r[0][1], r[1][1], r[2][1]]
+    nx = math.sqrt(sum(v * v for v in x)) or 1.0
+    x = [v / nx for v in x]
+    d = sum(a * b for a, b in zip(x, y))
+    y = [b - d * a for a, b in zip(x, y)]
+    ny = math.sqrt(sum(v * v for v in y)) or 1.0
+    y = [v / ny for v in y]
+    z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
+    return [[x[i], y[i], z[i]] for i in range(3)]
+
+
+def make_transform(rot3: Mat, t: Sequence[float]) -> Mat:
+    return [[rot3[0][0], rot3[0][1], rot3[0][2], t[0]],
+            [rot3[1][0], rot3[1][1], rot3[1][2], t[1]],
+            [rot3[2][0], rot3[2][1], rot3[2][2], t[2]],
+            [0.0, 0.0, 0.0, 1.0]]
+
+
+def rot3_of(m: Mat) -> Mat:
+    return [row[:3] for row in m[:3]]
+
+
+def trans_of(m: Mat) -> List[float]:
+    return [m[0][3], m[1][3], m[2][3]]
+
+
+def rigid_inverse(m: Mat) -> Mat:
+    rt = transpose(rot3_of(m))
+    t = mat_vec(rt, trans_of(m))
+    return make_transform(rt, [-v for v in t])
+
+
+def from_fb(fb: Sequence[float], orthonormal: bool = True) -> Mat:
+    """16 FBMatrix floats -> 4x4 column-vector matrix (rotation orthonormalised unless asked not to)."""
+    m = [[float(fb[4 * c + r]) for c in range(4)] for r in range(4)]
+    if orthonormal:
+        m = make_transform(_orthonormalize(rot3_of(m)), trans_of(m))
+    return m
+
+
+def to_fb(m: Mat) -> List[float]:
+    return [float(m[r][c]) for c in range(4) for r in range(4)]
+
+
+def as_rot3(x) -> Mat:
+    """A rotation given as 16 fb floats, a 4x4 or a 3x3 nested list -> orthonormal 3x3."""
+    if x is None:
+        return identity(3)
+    if len(x) == 16 and not isinstance(x[0], (list, tuple)):
+        return rot3_of(from_fb(x))
+    return _orthonormalize([list(row[:3]) for row in x[:3]])
+
+
+# MARK: MotionBuilder euler (rotation order XYZ)
+
+def _rx(a: float) -> Mat:
+    c, s = math.cos(a), math.sin(a)
+    return [[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]]
+
+
+def _ry(a: float) -> Mat:
+    c, s = math.cos(a), math.sin(a)
+    return [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]]
+
+
+def _rz(a: float) -> Mat:
+    c, s = math.cos(a), math.sin(a)
+    return [[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]
+
+
+def euler_xyz_to_matrix(rx: float, ry: float, rz: float) -> Mat:
+    """MotionBuilder rotation (degrees) with order kFBEulerXYZ: X applied first, so R = Rz . Ry . Rx (run-checked against
+    FBModel.GetMatrix in tests/test_camera.py new:FBMatrixLayout)."""
+    return mat_mul(_rz(math.radians(rz)), mat_mul(_ry(math.radians(ry)), _rx(math.radians(rx))))
+
+
+def matrix_to_euler_xyz(r: Mat, prev: Optional[Sequence[float]] = None) -> List[float]:
+    """Inverse of euler_xyz_to_matrix (degrees). With `prev`, picks the equivalent solution closest to it (no flips)."""
+    sy = max(-1.0, min(1.0, -r[2][0]))
+    ry = math.asin(sy)
+    if abs(sy) < 1.0 - 1e-12:
+        rx = math.atan2(r[2][1], r[2][2])
+        rz = math.atan2(r[1][0], r[0][0])
+    else:  # gimbal: put everything into X
+        rz = 0.0
+        rx = math.atan2(-r[1][2], r[1][1])  # R = Ry(+-90) . Rx: row 1 is (0, cos rx, -sin rx)
+    a = [math.degrees(rx), math.degrees(ry), math.degrees(rz)]
+    if prev is None:
+        return a
+    b = [a[0] + 180.0, 180.0 - a[1], a[2] + 180.0]  # the other solution of the same matrix
+    best = None
+    for cand in (a, b):
+        c = [_near(v, p) for v, p in zip(cand, prev)]
+        d = sum(abs(v - p) for v, p in zip(c, prev))
+        if best is None or d < best[0]:
+            best = (d, c)
+    return best[1]
+
+
+def _near(v: float, ref: float) -> float:
+    return v + 360.0 * round((ref - v) / 360.0)
+
+
+def unwrap_degrees(values: Sequence[float]) -> List[float]:
+    out: List[float] = []
+    for v in values:
+        out.append(v if not out else _near(v, out[-1]))
+    return out
+
+
+# MARK: Axes MotionBuilder <-> game
+
+# CRITICAL: game = P . mobu. det(P) = -1 (right- to left-handed), so P R P^T is still a proper rotation but its sense flips;
+# that flip is what makes "look up" = minus a rotation about MotionBuilder X come out as plus pitch.
+P = [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+PT = transpose(P)
+
+
+def mobu_to_game(v: Sequence[float]) -> List[float]:
+    return mat_vec(P, v)
+
+
+def game_to_mobu(v: Sequence[float]) -> List[float]:
+    return mat_vec(PT, v)
+
+
+def rest_eye_game(cam_cfg: dict) -> List[float]:
+    r = cam_cfg["rest_cm"]
+    return [float(r["forward"]), float(r["right"]), float(r["up"])]
+
+
+def rest_eye_mobu(cam_cfg: dict) -> List[float]:
+    return game_to_mobu(rest_eye_game(cam_cfg))
+
+
+# MARK: Unreal FRotator (engine source, read not run)
+
+def rotator_to_matrix(pitch: float, yaw: float, roll: float) -> Mat:
+    """Unreal's FRotationMatrix(FRotator) 3x3, Unreal layout: ROW i is the rotated axis i (X fwd, Y right, Z up).
+    Copied from C:/UE5-AS/Engine/Source/Runtime/Core/Public/Math/RotationTranslationMatrix.h lines 64-85."""
+    sp, cp = math.sin(math.radians(pitch)), math.cos(math.radians(pitch))
+    sy, cy = math.sin(math.radians(yaw)), math.cos(math.radians(yaw))
+    sr, cr = math.sin(math.radians(roll)), math.cos(math.radians(roll))
+    return [[cp * cy, cp * sy, sp],
+            [sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp],
+            [-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp]]
+
+
+def matrix_to_rotator(m: Mat) -> List[float]:
+    """(pitch, yaw, roll) degrees from an Unreal-layout 3x3 (rows = axes). TMatrix::Rotator(),
+    C:/UE5-AS/Engine/Source/Runtime/Core/Private/Math/UnrealMath.cpp lines 596-616. Pitch is in [-90, 90]."""
+    x, y, z = m[0], m[1], m[2]
+    pitch = math.degrees(math.atan2(x[2], math.sqrt(x[0] * x[0] + x[1] * x[1])))
+    yaw = math.degrees(math.atan2(x[1], x[0]))
+    sya = rotator_to_matrix(pitch, yaw, 0.0)[1]
+    roll = math.degrees(math.atan2(sum(a * b for a, b in zip(z, sya)), sum(a * b for a, b in zip(y, sya))))
+    return [pitch, yaw, roll]
+
+
+def mobu_rot_to_rotator(r_mobu: Mat) -> List[float]:
+    """A rotation relative to the character frame (MotionBuilder axes, column form) -> Unreal (pitch, yaw, roll)."""
+    rg = mat_mul(P, mat_mul(r_mobu, PT))  # column form in game axes
+    return matrix_to_rotator(transpose(rg))  # Unreal rows = our columns
+
+
+def rotator_to_mobu_rot(pitch: float, yaw: float, roll: float) -> Mat:
+    rg = transpose(rotator_to_matrix(pitch, yaw, roll))
+    return mat_mul(PT, mat_mul(rg, P))
+
+
+# MARK: Character frame and curves
+
+def character_frame(root_global: Mat, root_rest_rot: Mat) -> Mat:
+    """F = RootGlobal . inverse(RootRest): the root's frame with its rest tilt removed (identity in the stance pose)."""
+    return mat_mul(root_global, make_transform(transpose(root_rest_rot), [0.0, 0.0, 0.0]))
+
+
+def relative_to_character(root_fb: Sequence[float], cam_fb: Sequence[float], rest3: Mat) -> Mat:
+    """C = inverse(F) . CameraGlobal."""
+    f = character_frame(from_fb(root_fb), rest3)
+    return mat_mul(rigid_inverse(f), from_fb(cam_fb))
+
+
+def curve_names(family: str) -> List[str]:
+    return ["%s_%s" % (family, ch) for ch in CHANNELS]
+
+
+def to_curves(root_globals: Sequence[Sequence[float]], cam_globals: Sequence[Sequence[float]], root_rest_rot,
+              cam_cfg: dict, family: str) -> Dict[str, List[float]]:
+    """Per frame fb lists of the root joint and of camera_CTRL -> {"<family>_x".."<family>_roll": [one float per frame]}.
+    Translation: cm offset from cam_cfg rest_cm in the game's axes. Rotation: Unreal FRotator; yaw and roll unwrapped."""
+    if len(root_globals) != len(cam_globals):
+        raise ValueError("root has %d frames, camera %d" % (len(root_globals), len(cam_globals)))
+    rest3 = as_rot3(root_rest_rot)
+    eye = rest_eye_game(cam_cfg)
+    cols: List[List[float]] = [[] for _ in CHANNELS]
+    for rg, cg in zip(root_globals, cam_globals):
+        c = relative_to_character(rg, cg, rest3)
+        pos = mobu_to_game(trans_of(c))
+        rot = mobu_rot_to_rotator(rot3_of(c))
+        for i, v in enumerate([pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]] + rot):
+            cols[i].append(v)
+    cols[4] = unwrap_degrees(cols[4])
+    cols[5] = unwrap_degrees(cols[5])
+    return {name: col for name, col in zip(curve_names(family), cols)}
+
+
+def from_curves(curves: Dict[str, Sequence[float]], family: str, cam_cfg: dict) -> List[dict]:
+    """Inverse of to_curves: per frame {"t": xyz, "R": 3x3, "euler_xyz": rx ry rz, "matrix": 4x4} of the control relative
+    to the character frame, in MotionBuilder axes (t includes the rest eye position). Missing channels count as 0."""
+    names = curve_names(family)
+    n = max((len(curves[k]) for k in names if k in curves), default=0)
+    get = [curves.get(k) or [0.0] * n for k in names]
+    eye = rest_eye_game(cam_cfg)
+    out: List[dict] = []
+    prev = None
+    for i in range(n):
+        x, y, z, pitch, yaw, roll = (float(col[i]) for col in get)
+        t = game_to_mobu([x + eye[0], y + eye[1], z + eye[2]])
+        r = rotator_to_mobu_rot(pitch, yaw, roll)
+        e = matrix_to_euler_xyz(r, prev)
+        prev = e
+        out.append({"t": t, "R": r, "euler_xyz": e, "matrix": make_transform(r, t)})
+    return out
