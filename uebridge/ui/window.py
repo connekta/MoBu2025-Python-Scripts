@@ -1,0 +1,915 @@
+"""UE Bridge window (PySide6). Shows `model.BridgeModel` and forwards edits to it; no decisions live here.
+
+All MotionBuilder calls happen on the main thread: an export pumps QApplication.processEvents() from its progress callback.
+"""
+import os
+from typing import Dict, List, Optional
+
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from uebridge.ui import model as m
+
+Qt = QtCore.Qt
+USER = Qt.ItemDataRole.UserRole
+CHECKED, UNCHECKED = Qt.CheckState.Checked, Qt.CheckState.Unchecked
+GREEN, RED, DIM, AMBER = "#6fcf6f", "#ff6b6b", "#9a9a9a", "#e0b050"
+SAVE_DELAY_MS = 500
+WATCH_MS = 1000
+HELP_1P = ("Key camera_CTRL. Look through Camera_1P. Takes named <name>_1P export their camera as curves; "
+           "their 3P take must have the same range.")
+VERIFY_TIP = ("Compares every joint on every frame of the written file with the live scene.\n"
+              "About doubles the export time. A file that differs is kept as <name>.fbx.rejected.")
+
+STYLE = """
+QWidget#groupHeader { background-color: #3a3a3a; border-radius: 3px; }
+QLabel#groupTitle { font-weight: bold; }
+QLabel#dim { color: %(dim)s; }
+QLabel#message { color: %(red)s; font-size: 11pt; padding: 24px; }
+QLineEdit[invalid="true"] { border: 1px solid %(red)s; }
+QPushButton#primary { min-height: 30px; min-width: 140px; font-weight: bold; }
+QTreeWidget::item { padding: 1px 0px; }
+""" % {"dim": DIM, "red": RED}
+
+_window = None
+
+
+# MARK: Helpers
+
+def get_motionbuilder_main_window():
+    """MotionBuilder's main window (same search as the old exporter): title match first, then the largest top level."""
+    tops = QtWidgets.QApplication.topLevelWidgets()
+    for w in tops:
+        if "MotionBuilder" in w.windowTitle() and w.parentWidget() is None:
+            return w
+    tops = [w for w in tops if not isinstance(w, BridgeWindow)]
+    return max(tops, key=lambda w: w.width() * w.height()) if tops else None
+
+
+def _set_invalid(widget: QtWidgets.QWidget, reason: Optional[str], tip: str = "") -> None:
+    widget.setProperty("invalid", bool(reason))
+    widget.setToolTip(reason or tip)
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+
+
+def _dim_placeholder(edit: QtWidgets.QLineEdit) -> None:
+    # MotionBuilder's dark theme draws placeholder text nearly black on a dark field
+    pal = edit.palette()
+    pal.setColor(QtGui.QPalette.ColorRole.PlaceholderText, QtGui.QColor(DIM))
+    edit.setPalette(pal)
+
+
+def _small_button(text: str, tip: str) -> QtWidgets.QToolButton:
+    b = QtWidgets.QToolButton()
+    b.setText(text)
+    b.setToolTip(tip)
+    b.setAutoRaise(True)
+    return b
+
+
+def open_folder(path: Optional[str]) -> bool:
+    folder = path if path and os.path.isdir(path) else m.nearest_existing_folder(path)
+    if not folder:
+        return False
+    os.startfile(folder)
+    return True
+
+
+# MARK: Folder picker
+
+class FolderPicker(QtWidgets.QDialog):
+    """Tree of the folders below Content; returns the picked folder as a /Game path."""
+
+    def __init__(self, cfg: dict, current: str, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.setWindowTitle("Pick a game folder")
+        self.resize(420, 520)
+        lay = QtWidgets.QVBoxLayout(self)
+        self.fs = QtWidgets.QFileSystemModel(self)
+        self.fs.setFilter(QtCore.QDir.Filter.Dirs | QtCore.QDir.Filter.NoDotAndDotDot)
+        content = cfg["content_dir_abs"]
+        self.fs.setRootPath(content)
+        self.view = QtWidgets.QTreeView()
+        self.view.setModel(self.fs)
+        self.view.setRootIndex(self.fs.index(content))
+        for c in range(1, self.fs.columnCount()):
+            self.view.hideColumn(c)
+        self.view.setHeaderHidden(True)
+        self.view.doubleClicked.connect(lambda _i: self.accept())
+        lay.addWidget(QtWidgets.QLabel("%s = %s" % (cfg["game_root"], m.pj.norm(content))))
+        lay.addWidget(self.view, 1)
+        self.path_label = QtWidgets.QLabel()
+        self.path_label.setObjectName("dim")
+        lay.addWidget(self.path_label)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Ok |
+                                        QtWidgets.QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.view.selectionModel().currentChanged.connect(lambda *_: self.path_label.setText(self.game_path() or ""))
+        if current:
+            idx = self.fs.index(m.game_folder_to_dir(cfg, current))
+            if idx.isValid():
+                self.view.setCurrentIndex(idx)
+                self.view.scrollTo(idx)
+
+    def game_path(self) -> Optional[str]:
+        idx = self.view.currentIndex()
+        if not idx.isValid():
+            return None
+        return m.dir_to_game_folder(self.cfg, self.fs.filePath(idx))
+
+
+# MARK: Group header
+
+class GroupHeader(QtWidgets.QWidget):
+    """Row widget of a group item: title, checked/total, all/none, game folder, camera family."""
+
+    def __init__(self, win: "BridgeWindow", key: str, label: str):
+        super().__init__()
+        self.win, self.key = win, key
+        self.setObjectName("groupHeader")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(4, 2, 4, 2)
+        lay.setSpacing(4)
+        self.title = QtWidgets.QLabel(label)
+        self.title.setObjectName("groupTitle")
+        self.count = QtWidgets.QLabel("0/0")
+        self.count.setObjectName("dim")
+        self.count.setToolTip("checked / exportable takes")
+        self.all_btn = _small_button("All", "Check every take of this group")
+        self.none_btn = _small_button("None", "Uncheck every take of this group")
+        self.all_btn.clicked.connect(lambda: win.check_group(key, True))
+        self.none_btn.clicked.connect(lambda: win.check_group(key, False))
+        self.folder = QtWidgets.QLineEdit()
+        self.folder.setMinimumWidth(180)
+        _dim_placeholder(self.folder)
+        self.folder_tip = ("Game folder of this group (%s/...). Takes export to <folder>/<prefix><take>."
+                           % (win.model.cfg or {}).get("game_root", "/Game"))
+        if key == m.NO_GROUP:
+            self.folder_tip = "The default game folder: used by takes before the first group and by groups without a folder."
+        self.folder.setToolTip(self.folder_tip)
+        self.folder.textEdited.connect(lambda t: win.set_group_folder(key, t, from_widget=True))
+        self.pick = _small_button("...", "Pick a folder that exists below Content")
+        self.pick.clicked.connect(lambda: win.pick_folder(key))
+        self.family = QtWidgets.QComboBox()
+        self.family.addItems(list(m.FAMILIES))
+        self.family.setToolTip("Camera curve family of this first-person group: action -> act_*, bob -> bob_*")
+        self.family.currentTextChanged.connect(lambda t: win.set_group_family(key, t))
+        lay.addWidget(self.title)
+        lay.addWidget(self.count)
+        lay.addWidget(self.all_btn)
+        lay.addWidget(self.none_btn)
+        lay.addStretch(1)
+        lay.addWidget(self.folder, 3)
+        lay.addWidget(self.pick)
+        lay.addWidget(self.family)
+
+    def show_group(self, g: m.GroupView) -> None:
+        c, n = g.counts()
+        self.count.setText("%d/%d" % (c, n))
+        if not self.folder.hasFocus() and self.folder.text() != g.game_path:
+            self.folder.setText(g.game_path)
+            _set_invalid(self.folder, None, self.folder_tip)
+        self.folder.setPlaceholderText(g.placeholder)
+        self.family.setVisible(g.is_1p)
+        if self.family.currentText() != g.family:
+            self.family.blockSignals(True)
+            self.family.setCurrentText(g.family)
+            self.family.blockSignals(False)
+
+
+# MARK: Window
+
+class BridgeWindow(QtWidgets.QMainWindow):
+    TAKE_COLS = ["Take", "Kind", "Range", "Unreal asset", "Last export"]
+    GAME_COLS = ["Name", "FBX on disk", "Take"]
+
+    def __init__(self, parent=None, model: Optional[m.BridgeModel] = None):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.Window)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.setWindowTitle("UE Bridge")
+        self.setMinimumSize(720, 640)
+        self.resize(960, 760)
+        self.setStyleSheet(STYLE)
+        self.model = model or m.BridgeModel()
+        self.group_items: Dict[str, QtWidgets.QTreeWidgetItem] = {}
+        self.headers: Dict[str, GroupHeader] = {}
+        self.take_items: Dict[str, QtWidgets.QTreeWidgetItem] = {}
+        self._structure = None
+        self._sig = None
+        self._busy = False
+        self._updating = False
+        self._replan = False
+        self._game_stale = True
+        self.game_entries: List[dict] = []
+        self.confirm = self._confirm_dialog  # tests replace it
+        self._build_ui()
+        self._save_timer = QtCore.QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(SAVE_DELAY_MS)
+        self._save_timer.timeout.connect(self.flush)
+        self._watch = QtCore.QTimer(self)
+        self._watch.setInterval(WATCH_MS)
+        self._watch.timeout.connect(self.check_scene)
+        self._watch.start()
+        self.refresh()
+
+    # MARK: Build
+
+    def _build_ui(self) -> None:
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        root = QtWidgets.QVBoxLayout(central)
+        root.setContentsMargins(10, 10, 10, 6)
+        root.setSpacing(8)
+
+        top = QtWidgets.QGridLayout()
+        top.setHorizontalSpacing(8)
+        self.project_label = QtWidgets.QLabel()
+        self.scene_label = QtWidgets.QLabel()
+        self.fps_label = QtWidgets.QLabel()
+        for lab in (self.project_label, self.scene_label, self.fps_label):
+            lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        top.addWidget(QtWidgets.QLabel("Project:"), 0, 0)
+        top.addWidget(self.project_label, 0, 1)
+        top.addWidget(QtWidgets.QLabel("Scene:"), 1, 0)
+        top.addWidget(self.scene_label, 1, 1)
+        top.addWidget(QtWidgets.QLabel("Frame rate:"), 2, 0)
+        top.addWidget(self.fps_label, 2, 1)
+        top.setColumnStretch(1, 1)
+        self.refresh_btn = QtWidgets.QPushButton("Refresh")
+        self.refresh_btn.setToolTip("Re-read the scene's takes and its bridge data")
+        self.refresh_btn.clicked.connect(self.refresh)
+        top.addWidget(self.refresh_btn, 0, 2, 2, 1, Qt.AlignmentFlag.AlignTop)
+        root.addLayout(top)
+
+        self.stack = QtWidgets.QStackedWidget()
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(self._build_export_tab(), "Export")
+        self.tabs.addTab(self._build_game_tab(), "Game")
+        self.tabs.addTab(self._build_1p_tab(), "First person")
+        self.tabs.currentChanged.connect(self._tab_changed)
+        self.message = QtWidgets.QLabel()
+        self.message.setObjectName("message")
+        self.message.setWordWrap(True)
+        self.message.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.stack.addWidget(self.tabs)
+        self.stack.addWidget(self.message)
+        root.addWidget(self.stack, 1)
+
+        self.status_label = QtWidgets.QLabel()
+        self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.statusBar().addWidget(self.status_label, 1)
+
+    def _build_export_tab(self) -> QtWidgets.QWidget:
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        self.tree = QtWidgets.QTreeWidget()
+        self.tree.setColumnCount(len(self.TAKE_COLS))
+        self.tree.setHeaderLabels(self.TAKE_COLS)
+        self.tree.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.tree.setUniformRowHeights(False)
+        self.tree.setRootIsDecorated(True)
+        hdr = self.tree.header()
+        hdr.setStretchLastSection(False)
+        for c, mode in enumerate([QtWidgets.QHeaderView.ResizeMode.Interactive,
+                                  QtWidgets.QHeaderView.ResizeMode.ResizeToContents,
+                                  QtWidgets.QHeaderView.ResizeMode.ResizeToContents,
+                                  QtWidgets.QHeaderView.ResizeMode.Stretch,
+                                  QtWidgets.QHeaderView.ResizeMode.ResizeToContents]):
+            hdr.setSectionResizeMode(c, mode)
+        self.tree.setColumnWidth(0, 200)
+        self.tree.itemChanged.connect(self._item_changed)
+        self.tree.itemExpanded.connect(lambda it: self._expanded(it, True))
+        self.tree.itemCollapsed.connect(lambda it: self._expanded(it, False))
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._take_menu)
+        lay.addWidget(self.tree, 3)
+
+        opts = QtWidgets.QGridLayout()
+        opts.addWidget(QtWidgets.QLabel("Default game folder:"), 0, 0)
+        self.default_edit = QtWidgets.QLineEdit()
+        self.default_tip = "Used by takes before the first group and by groups without a folder of their own"
+        self.default_edit.setToolTip(self.default_tip)
+        self.default_edit.textEdited.connect(lambda t: self.set_group_folder(m.NO_GROUP, t, from_widget=True))
+        opts.addWidget(self.default_edit, 0, 1)
+        self.default_pick = _small_button("...", "Pick a folder that exists below Content")
+        self.default_pick.clicked.connect(lambda: self.pick_folder(m.NO_GROUP))
+        opts.addWidget(self.default_pick, 0, 2)
+        opts.addWidget(QtWidgets.QLabel("File-name prefix:"), 0, 3)
+        self.prefix_edit = QtWidgets.QLineEdit()
+        self.prefix_edit.setToolTip("Put in front of every take name to make the asset name (e.g. A_)")
+        self.prefix_edit.setMaximumWidth(140)
+        self.prefix_edit.textEdited.connect(self.set_prefix)
+        opts.addWidget(self.prefix_edit, 0, 4)
+        opts.setColumnStretch(1, 1)
+        lay.addLayout(opts)
+
+        run = QtWidgets.QHBoxLayout()
+        self.verify_cb = QtWidgets.QCheckBox("Verify against the scene")
+        self.verify_cb.setToolTip(VERIFY_TIP)
+        self.queue_cb = QtWidgets.QCheckBox("Queue for Unreal")
+        self.queue_cb.setChecked(True)
+        self.queue_cb.setToolTip("Add every exported take to Unreal's import queue")
+        self.export_btn = QtWidgets.QPushButton("Export checked")
+        self.export_btn.setObjectName("primary")
+        self.export_btn.setToolTip("Export every checked take (right-click a take to export only that one)")
+        self.export_btn.clicked.connect(lambda: self.export_takes(None))
+        run.addWidget(self.verify_cb)
+        run.addWidget(self.queue_cb)
+        run.addStretch(1)
+        run.addWidget(self.export_btn)
+        lay.addLayout(run)
+
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        lay.addWidget(self.progress)
+
+        res_row = QtWidgets.QHBoxLayout()
+        self.results = QtWidgets.QListWidget()
+        self.results.setToolTip("Result of the last export; select a line and press Open folder")
+        self.results.setMinimumHeight(90)
+        self.results.itemSelectionChanged.connect(self._result_selected)
+        self.results.itemDoubleClicked.connect(lambda _i: self.open_result_folder())
+        res_row.addWidget(self.results, 1)
+        self.open_btn = QtWidgets.QPushButton("Open folder")
+        self.open_btn.setToolTip("Open the folder of the selected result's FBX")
+        self.open_btn.setEnabled(False)
+        self.open_btn.clicked.connect(self.open_result_folder)
+        res_row.addWidget(self.open_btn, 0, Qt.AlignmentFlag.AlignTop)
+        lay.addLayout(res_row, 1)
+        return w
+
+    def _build_game_tab(self) -> QtWidgets.QWidget:
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(6, 6, 6, 6)
+        self.game_source = QtWidgets.QLabel()
+        self.game_source.setObjectName("dim")
+        lay.addWidget(self.game_source)
+        self.game_filter = QtWidgets.QLineEdit()
+        self.game_filter.setPlaceholderText("Filter (part of the path)")
+        _dim_placeholder(self.game_filter)
+        self.game_filter.setClearButtonEnabled(True)
+        self.game_filter.textChanged.connect(lambda _t: self._fill_game_tree())
+        lay.addWidget(self.game_filter)
+        self.game_tree = QtWidgets.QTreeWidget()
+        self.game_tree.setHeaderLabels(self.GAME_COLS)
+        self.game_tree.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        gh = self.game_tree.header()
+        gh.setStretchLastSection(False)
+        gh.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        gh.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        gh.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.game_tree.itemSelectionChanged.connect(self._game_selection_changed)
+        self.game_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.game_tree.customContextMenuRequested.connect(self._game_menu)
+        lay.addWidget(self.game_tree, 1)
+        row = QtWidgets.QHBoxLayout()
+        self.import_btn = QtWidgets.QPushButton("Import as take")
+        self.import_btn.clicked.connect(self.import_selected)
+        self.link_btn = QtWidgets.QPushButton("Link to take...")
+        self.link_btn.setToolTip("Make a scene take export to the selected asset")
+        self.link_btn.clicked.connect(lambda: self._link_menu().exec(QtGui.QCursor.pos()))
+        row.addWidget(self.import_btn)
+        row.addWidget(self.link_btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.game_result = QtWidgets.QLabel()
+        self.game_result.setWordWrap(True)
+        self.game_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.game_result)
+        return w
+
+    def _build_1p_tab(self) -> QtWidgets.QWidget:
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+        self.cam_status = QtWidgets.QLabel()
+        self.cam_status.setWordWrap(True)
+        lay.addWidget(self.cam_status)
+        self.cam_btn = QtWidgets.QPushButton("Add / update camera control")
+        self.cam_btn.clicked.connect(self.ensure_camera)
+        self.twin_btn = QtWidgets.QPushButton("Make 1P twin of the selected takes")
+        self.twin_btn.clicked.connect(self.make_twins)
+        for b in (self.cam_btn, self.twin_btn):
+            b.setMinimumHeight(28)
+            lay.addWidget(b, 0, Qt.AlignmentFlag.AlignLeft)
+        self.fp_result = QtWidgets.QLabel()
+        self.fp_result.setWordWrap(True)
+        self.fp_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.fp_result)
+        help_lab = QtWidgets.QLabel(HELP_1P)
+        help_lab.setObjectName("dim")
+        help_lab.setWordWrap(True)
+        lay.addWidget(help_lab)
+        lay.addStretch(1)
+        return w
+
+    # MARK: Refresh
+
+    def refresh(self) -> None:
+        if self._busy:
+            return
+        self._save_timer.stop()
+        self.model.reload()
+        self._replan = False
+        try:
+            self._sig = m.scene_signature()
+        except Exception:
+            self._sig = None
+        self._show_top()
+        if self.model.error:
+            self.message.setText(self.model.error)
+            self.stack.setCurrentWidget(self.message)
+            self._clear_tree()
+        else:
+            self.stack.setCurrentWidget(self.tabs)
+            self._show_takes()
+        self._game_stale = True
+        if self.tabs.currentIndex() == 1:
+            self.refresh_game()
+        self._update_modules()
+
+    def check_scene(self) -> None:
+        """Watch timer: reload when the scene's file name or takes changed. Only while visible and idle."""
+        if self._busy or not self.isVisible():
+            return
+        try:
+            sig = m.scene_signature()
+        except Exception:
+            return
+        if sig != self._sig:
+            self.refresh()
+
+    def _show_top(self) -> None:
+        cfg = self.model.cfg
+        if cfg:
+            self.project_label.setText("%s   <span style='color:%s'>%s</span>" % (cfg.get("name", "?"), DIM, cfg["root"]))
+        else:
+            self.project_label.setText("<span style='color:%s'>(none)</span>" % DIM)
+        self.scene_label.setText(m.pj.norm(self.model.scene_path) if self.model.scene_path else "(never saved)")
+        fps = self.model.fps
+        if cfg:
+            want = float(cfg.get("fps", 30))
+            ok = abs(fps - want) <= 1e-3
+            self.fps_label.setText("<span style='color:%s'>%g fps</span>  (project %g fps)" % (GREEN if ok else RED, fps, want))
+        else:
+            self.fps_label.setText("%g fps" % fps)
+
+    def _clear_tree(self) -> None:
+        self._updating = True
+        self.tree.clear()
+        self._updating = False
+        self.group_items, self.headers, self.take_items = {}, {}, {}
+        self._structure = None
+
+    def _show_takes(self) -> None:
+        mod = self.model
+        structure = tuple((g.key, g.label, tuple(r.name for r in g.rows)) for g in mod.groups)
+        self._updating = True
+        try:
+            if structure != self._structure:
+                self._rebuild_tree()
+                self._structure = structure
+            for g in mod.groups:
+                self.headers[g.key].show_group(g)
+                gi = self.group_items[g.key]
+                if gi.isExpanded() == g.collapsed:
+                    gi.setExpanded(not g.collapsed)
+                for r in g.rows:
+                    self._fill_row(self.take_items[r.name], r)
+            data = mod.data or {}
+            if not self.default_edit.hasFocus():
+                self.default_edit.setText(data.get("default_game_path") or "")
+                _set_invalid(self.default_edit, None, self.default_tip)
+            if not self.prefix_edit.hasFocus():
+                self.prefix_edit.setText(data.get("prefix") or "")
+        finally:
+            self._updating = False
+
+    def _rebuild_tree(self) -> None:
+        self.tree.clear()
+        self.group_items, self.headers, self.take_items = {}, {}, {}
+        for g in self.model.groups:
+            gi = QtWidgets.QTreeWidgetItem(self.tree)
+            gi.setData(0, USER, ("group", g.key))
+            gi.setFlags(Qt.ItemFlag.ItemIsEnabled)
+            gi.setFirstColumnSpanned(True)
+            header = GroupHeader(self, g.key, g.label)
+            self.tree.setItemWidget(gi, 0, header)
+            gi.setSizeHint(0, header.sizeHint())
+            self.group_items[g.key] = gi
+            self.headers[g.key] = header
+            for r in g.rows:
+                it = QtWidgets.QTreeWidgetItem(gi)
+                it.setData(0, USER, ("take", r.name))
+                self.take_items[r.name] = it
+            gi.setExpanded(not g.collapsed)
+
+    def _fill_row(self, it: QtWidgets.QTreeWidgetItem, r: m.TakeRow) -> None:
+        if r.skip:
+            it.setFlags(Qt.ItemFlag.NoItemFlags)
+            it.setToolTip(0, "Takes ending in [X] are unfinished and never export")
+        else:
+            it.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsUserCheckable)
+            it.setToolTip(0, r.name)
+        it.setText(0, r.name)
+        it.setCheckState(0, CHECKED if r.checked else UNCHECKED)
+        it.setText(1, r.tag_text)
+        it.setForeground(1, QtGui.QBrush(QtGui.QColor(RED if r.pair_problem else DIM)))
+        it.setToolTip(1, r.pair_problem or ("first-person take of %r" % r.pair_name if r.kind == "1P" else "third-person take"))
+        it.setText(2, r.range_text)
+        if r.skip:
+            it.setText(3, "skipped")
+            it.setToolTip(3, "")
+            it.setForeground(3, QtGui.QBrush(QtGui.QColor(DIM)))
+        elif r.problem:
+            it.setText(3, r.problem)
+            it.setToolTip(3, r.problem)
+            it.setForeground(3, QtGui.QBrush(QtGui.QColor(RED)))
+        else:
+            it.setText(3, (r.asset or "") + ("   (linked)" if r.linked else ""))
+            it.setToolTip(3, (r.asset or "") + ("\nset by a link from the Game tab" if r.linked else ""))
+            it.setForeground(3, QtGui.QBrush(QtGui.QColor(DIM)))
+        if r.last_ok is None:
+            it.setText(4, "")
+            it.setToolTip(4, "never exported")
+        elif r.last_ok:
+            it.setText(4, "✔ " + m.local_time(r.last_utc))
+            it.setForeground(4, QtGui.QBrush(QtGui.QColor(GREEN)))
+            it.setToolTip(4, "last export ok")
+        else:
+            it.setText(4, "✖ " + m.local_time(r.last_utc))
+            it.setForeground(4, QtGui.QBrush(QtGui.QColor(RED)))
+            it.setToolTip(4, r.last_error or "failed")
+
+    def _update_modules(self) -> None:
+        cam, cam_why = m.optional_module("camera", m.CAMERA_ATTRS)
+        imp, imp_why = m.optional_module("importer", m.IMPORTER_ATTRS)
+        ok = not self.model.error
+        self.cam_btn.setEnabled(bool(cam) and ok)
+        self.cam_btn.setToolTip(cam_why or "Create or update camera_CTRL and Camera_1P from the project's camera numbers")
+        self.twin_btn.setEnabled(bool(imp) and ok)
+        self.twin_btn.setToolTip(imp_why or "Make <take>_1P for every take selected on the Export tab")
+        self.importer_why = imp_why
+        self.cam_status.setText(self.model.camera_status())
+        self._game_selection_changed()
+
+    # MARK: Edits (forwarded to the model)
+
+    def _schedule_save(self, replan: bool = False) -> None:
+        self._replan = self._replan or replan
+        self._save_timer.start()
+
+    def flush(self) -> None:
+        """Write pending edits now (the debounce timer calls this); re-plan when an edit changes asset paths."""
+        self._save_timer.stop()
+        if self._busy:
+            return
+        if self._replan:
+            self.refresh()
+            return
+        err = self.model.flush()
+        if err:
+            self.set_status("Could not save: %s" % err, error=True)
+
+    def set_group_folder(self, key: str, text: str, from_widget: bool = False) -> Optional[str]:
+        err = self.model.set_group_folder(key, text)
+        widget = self.default_edit if key == m.NO_GROUP else (self.headers[key].folder if key in self.headers else None)
+        if widget is not None:
+            if not from_widget:
+                widget.setText(text)
+            tip = self.default_tip if key == m.NO_GROUP else self.headers[key].folder_tip
+            _set_invalid(widget, err, tip)
+        if err:
+            self.set_status("Game folder not saved: %s" % err, error=True)
+        else:
+            self._schedule_save(replan=True)
+        return err
+
+    def set_group_family(self, key: str, family: str) -> None:
+        if self._updating:
+            return
+        self.model.set_group_family(key, family)
+        self._schedule_save(replan=True)
+
+    def set_prefix(self, text: str) -> None:
+        if self.prefix_edit.text() != text:
+            self.prefix_edit.setText(text)
+        self.model.set_prefix(text)
+        self._schedule_save(replan=True)
+
+    def check_group(self, key: str, checked: bool) -> None:
+        g = self.model.group(key)
+        if g:
+            self.set_checked([r.name for r in g.rows], checked)
+
+    def set_checked(self, names, checked: bool) -> None:
+        changed = self.model.set_checked(names, checked)
+        if changed:
+            self._show_takes()
+            self._schedule_save()
+
+    def set_collapsed(self, key: str, collapsed: bool) -> None:
+        gi = self.group_items.get(key)
+        if gi is not None and gi.isExpanded() == collapsed:
+            gi.setExpanded(not collapsed)  # the signal stores it
+        else:
+            self.model.set_collapsed(key, collapsed)
+            self._schedule_save()
+
+    def _item_changed(self, it: QtWidgets.QTreeWidgetItem, col: int) -> None:
+        if self._updating or col != 0:
+            return
+        kind = it.data(0, USER)
+        if not kind or kind[0] != "take":
+            return
+        row = self.model.rows.get(kind[1])
+        want = it.checkState(0) == CHECKED
+        if row is not None and row.checked != want:
+            # checking one of several selected rows checks all of them
+            names = [kind[1]]
+            if it.isSelected():
+                names += [n for n in self.selected_takes() if n != kind[1]]
+            self.set_checked(names, want)
+
+    def _expanded(self, it: QtWidgets.QTreeWidgetItem, expanded: bool) -> None:
+        if self._updating:
+            return
+        kind = it.data(0, USER)
+        if kind and kind[0] == "group":
+            self.model.set_collapsed(kind[1], not expanded)
+            self._schedule_save()
+
+    def pick_folder(self, key: str) -> None:
+        cfg = self.model.cfg
+        if not cfg:
+            return
+        if not os.path.isdir(cfg["content_dir_abs"]):
+            self.set_status("No Content folder at %s" % cfg["content_dir_abs"], error=True)
+            return
+        g = self.model.group(key)
+        current = (self.model.data or {}).get("default_game_path") if key == m.NO_GROUP else (g.game_path if g else "")
+        dlg = FolderPicker(cfg, current or "", self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted and dlg.game_path():
+            self.set_group_folder(key, dlg.game_path())
+
+    # MARK: Export
+
+    def selected_takes(self) -> List[str]:
+        out = []
+        for it in self.tree.selectedItems():
+            kind = it.data(0, USER)
+            if kind and kind[0] == "take":
+                out.append(kind[1])
+        return out
+
+    def export_takes(self, names: Optional[List[str]] = None) -> List[m.ResultLine]:
+        """names None = the checked takes. Results go to the result list; nothing raises."""
+        if self._busy:
+            return []
+        self._save_timer.stop()
+        self._busy = True
+        self.export_btn.setEnabled(False)
+        self.tree.setEnabled(False)
+        self.results.clear()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+
+        def progress(i, n, job, res):
+            self.progress.setMaximum(max(n, 1))
+            self.progress.setValue(i + (0 if res is None else 1))
+            if res is None:
+                self.set_status("Exporting %s (%d of %d)" % (job.take.name, i + 1, n))
+            QtWidgets.QApplication.processEvents()
+
+        try:
+            if self._replan:
+                self.model.reload()
+                self._replan = False
+            lines = self.model.export(names, verify=self.verify_cb.isChecked(), queue=self.queue_cb.isChecked(),
+                                      progress=progress)
+        finally:
+            self._busy = False
+            self.export_btn.setEnabled(True)
+            self.tree.setEnabled(True)
+        for line in lines:
+            item = QtWidgets.QListWidgetItem(("✔ " if line.ok else "✖ ") + line.text)
+            item.setForeground(QtGui.QBrush(QtGui.QColor(GREEN if line.ok else RED)))
+            item.setToolTip(line.text if not line.fbx else "%s\n%s" % (line.text, line.fbx))
+            item.setData(USER, line.fbx)
+            self.results.addItem(item)
+        ok = sum(1 for l in lines if l.ok)
+        self.set_status("Export: %d ok, %d failed" % (ok, len(lines) - ok), error=ok < len(lines))
+        self.refresh()
+        return lines
+
+    def _result_selected(self) -> None:
+        it = self.results.currentItem()
+        self.open_btn.setEnabled(bool(it and it.data(USER)))
+
+    def result_folder(self) -> Optional[str]:
+        it = self.results.currentItem()
+        fbx = it.data(USER) if it else None
+        if not fbx:
+            return None
+        return os.path.dirname(fbx) if os.path.isdir(os.path.dirname(fbx)) else m.nearest_existing_folder(fbx)
+
+    def open_result_folder(self) -> None:
+        folder = self.result_folder()
+        if folder:
+            os.startfile(folder)
+
+    def _take_menu(self, pos) -> None:
+        it = self.tree.itemAt(pos)
+        kind = it.data(0, USER) if it else None
+        if not kind or kind[0] != "take":
+            return
+        row = self.model.rows.get(kind[1])
+        if row is None or row.skip:
+            return
+        menu = QtWidgets.QMenu(self)
+        menu.addAction("Export this take", lambda: self.export_takes([row.name]))
+        if row.linked:
+            menu.addAction("Remove the asset link", lambda: self.link_take(row.name, None))
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    # MARK: Game tab
+
+    def _tab_changed(self, index: int) -> None:
+        if index == 1 and self._game_stale:
+            self.refresh_game()
+
+    def refresh_game(self) -> None:
+        entries, source, err = self.model.game_animations()
+        self.game_entries = entries
+        self.game_source.setText(err if err else source)
+        self._game_stale = False
+        self._fill_game_tree()
+
+    def _fill_game_tree(self) -> None:
+        flt = self.game_filter.text().strip().lower()
+        self.game_tree.clear()
+        folders: Dict[str, QtWidgets.QTreeWidgetItem] = {}
+        shown = [e for e in self.game_entries if not flt or flt in e["asset"].lower()]
+        for e in shown:
+            parts = e["asset"].strip("/").split("/")
+            parent = None
+            path = ""
+            for p in parts[:-1]:
+                path += "/" + p
+                if path not in folders:
+                    fi = QtWidgets.QTreeWidgetItem(parent or self.game_tree)
+                    fi.setText(0, p)
+                    fi.setFlags(Qt.ItemFlag.ItemIsEnabled)
+                    folders[path] = fi
+                parent = folders[path]
+            leaf = QtWidgets.QTreeWidgetItem(parent or self.game_tree)
+            leaf.setText(0, parts[-1])
+            leaf.setToolTip(0, e["asset"] + ("\n%s frames" % e["frames"] if e.get("frames") else ""))
+            leaf.setText(1, ("yes  " + e.get("fbx_time", "")) if e.get("fbx_exists") else "no")
+            leaf.setToolTip(1, e.get("fbx") or "")
+            leaf.setForeground(1, QtGui.QBrush(QtGui.QColor(GREEN if e.get("fbx_exists") else DIM)))
+            leaf.setText(2, e.get("take") or "")
+            leaf.setData(0, USER, e)
+        if flt or len(shown) < 200:
+            self.game_tree.expandAll()
+        else:
+            self.game_tree.expandToDepth(1)
+        self._game_selection_changed()
+
+    def selected_game_entries(self) -> List[dict]:
+        return [it.data(0, USER) for it in self.game_tree.selectedItems() if isinstance(it.data(0, USER), dict)]
+
+    def _game_selection_changed(self) -> None:
+        sel = self.selected_game_entries()
+        why = getattr(self, "importer_why", "")
+        can = bool(not why and any(e.get("fbx_exists") for e in sel))
+        self.import_btn.setEnabled(can)
+        self.import_btn.setToolTip(why or ("Import the selected FBX files as new takes" if can else
+                                           "Select animations that have an FBX on disk"))
+        self.link_btn.setEnabled(len(sel) == 1 and bool(self.model.rows))
+
+    def import_selected(self) -> List[str]:
+        sel = self.selected_game_entries()
+        if not sel:
+            return []
+        self._busy = True
+        try:
+            lines = self.model.import_entries(sel)
+        finally:
+            self._busy = False
+        self.game_result.setText("\n".join(lines))
+        self.refresh()
+        return lines
+
+    def _link_menu(self, entry: Optional[dict] = None) -> QtWidgets.QMenu:
+        menu = QtWidgets.QMenu("Link to take", self)
+        sel = [entry] if entry else self.selected_game_entries()
+        if len(sel) != 1:
+            menu.addAction("Select one animation first").setEnabled(False)
+            return menu
+        asset = sel[0]["asset"]
+        for g in self.model.groups:
+            names = [r.name for r in g.rows if not r.skip]
+            if not names:
+                continue
+            sub = menu.addMenu(g.label)
+            for n in names:
+                sub.addAction(n, lambda n=n: self.link_take(n, asset))
+        return menu
+
+    def _game_menu(self, pos) -> None:
+        it = self.game_tree.itemAt(pos)
+        e = it.data(0, USER) if it else None
+        if not isinstance(e, dict):
+            return
+        menu = QtWidgets.QMenu(self)
+        a = menu.addAction("Import as take", self.import_selected)
+        a.setEnabled(self.import_btn.isEnabled())
+        menu.addMenu(self._link_menu(e))
+        menu.exec(self.game_tree.viewport().mapToGlobal(pos))
+
+    def link_take(self, take: str, asset: Optional[str]) -> Optional[str]:
+        err = self.model.link_asset(take, asset)
+        if err:
+            self.set_status("Link refused: %s" % err, error=True)
+            return err
+        self.set_status("%s now exports to %s" % (take, asset) if asset else "%s: asset link removed" % take)
+        self._replan = True
+        self.flush()
+        return None
+
+    # MARK: First person
+
+    def _confirm_dialog(self, text: str) -> bool:
+        r = QtWidgets.QMessageBox.question(self, "UE Bridge", text)
+        return r == QtWidgets.QMessageBox.StandardButton.Yes
+
+    def ensure_camera(self) -> str:
+        if not self.cam_btn.isEnabled():
+            return ""
+        if not self.confirm("This adds or updates camera_CTRL and Camera_1P in the scene's rig.\nContinue?"):
+            return ""
+        text = self.model.ensure_camera()
+        self.fp_result.setText(text)
+        self.cam_status.setText(self.model.camera_status())
+        return text
+
+    def make_twins(self) -> List[str]:
+        if not self.twin_btn.isEnabled():
+            return []
+        lines = self.model.make_twins(self.selected_takes())
+        self.fp_result.setText("\n".join(lines))
+        self.refresh()
+        return lines
+
+    # MARK: Misc
+
+    def set_status(self, text: str, error: bool = False) -> None:
+        self.status_label.setText(text)
+        self.status_label.setStyleSheet("color: %s;" % RED if error else "")
+
+    def closeEvent(self, event) -> None:
+        if self._busy:
+            event.ignore()
+            return
+        self._watch.stop()
+        self._save_timer.stop()
+        err = self.model.flush()
+        if err:
+            self.set_status("Could not save: %s" % err, error=True)
+        super().closeEvent(event)
+
+
+# MARK: Entry
+
+def _alive(w) -> bool:
+    try:
+        import shiboken6
+        return shiboken6.isValid(w)
+    except Exception:
+        return False
+
+
+def show() -> BridgeWindow:
+    """Open the window, or raise and refresh the one that is already open."""
+    global _window
+    if _window is not None and _alive(_window):
+        _window.refresh()
+        _window.showNormal()
+        _window.raise_()
+        _window.activateWindow()
+        return _window
+    _window = BridgeWindow(get_motionbuilder_main_window())
+    _window.show()
+    return _window

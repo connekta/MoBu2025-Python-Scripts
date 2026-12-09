@@ -241,8 +241,10 @@ def queue_import(cfg: dict, asset: str, fbx: str, sidecar: str) -> dict:
     """Adds (or replaces) the asset's item. Returns the new item."""
     asset = package_path(asset)
     items = [i for i in load_queue(cfg) if package_path(i.get("asset")) != asset]
-    # CRITICAL: Unreal removes a processed item by (asset, queued_utc, fbx); queued_utc has one-second resolution.
-    item = {"asset": asset, "fbx": norm(fbx), "sidecar": norm(sidecar), "queued_utc": utc_now()}
+    # CRITICAL: Unreal removes a processed item by the exact strings (asset, queued_utc, fbx). Milliseconds here, so a
+    # re-export queued while Unreal is importing the previous one never shares its key and is not dropped unimported.
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    item = {"asset": asset, "fbx": norm(fbx), "sidecar": norm(sidecar), "queued_utc": stamp}
     items.append(item)
     write_json_atomic(queue_path(cfg), {"schema": SCHEMA, "items": items})
     return item

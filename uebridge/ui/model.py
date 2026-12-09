@@ -1,0 +1,561 @@
+"""Window model (no Qt): the take list, group settings, export, game list, import and camera actions as plain objects.
+
+Edits change `data` at once and are queued as small operations; flush() applies them to a FRESH load of the scene data
+file and saves, so other data in that file (written by a batch run or by hand) is never lost.
+"""
+import datetime
+import importlib
+import os
+import traceback
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional, Tuple
+
+from uebridge import BridgeError
+from uebridge.mobu import boot
+from uebridge import batch
+from uebridge import project as pj
+from uebridge import scene as sc
+from uebridge import scenefile as sf
+from uebridge.export import scene_fps
+from uebridge.takes import is_header, mirror_group_label, parse_takes
+
+boot()
+from pyfbsdk import FBApplication, FBSystem  # noqa: E402
+
+NO_GROUP = ""
+NO_GROUP_LABEL = "(no group)"
+FAMILIES = ("action", "bob")
+CAMERA_ATTRS = ("find_rig", "ensure_camera_rig")
+IMPORTER_ATTRS = ("import_fbx_as_take", "make_twin")
+
+
+# MARK: Helpers
+
+def optional_module(name: str, attrs=()) -> Tuple[Optional[object], str]:
+    """(module, "") or (None, reason) for a uebridge module that other work may not have finished yet."""
+    try:
+        # CRITICAL: import_module honours sys.modules[name] = None (tests simulate a missing module that way);
+        # `from uebridge import x` would find a cached package attribute instead.
+        mod = importlib.import_module("uebridge." + name)
+    except ImportError:
+        return None, "not available yet (uebridge.%s is missing)" % name
+    except Exception as e:
+        return None, "not available yet (uebridge.%s fails to load: %s)" % (name, e)
+    missing = [a for a in attrs if not callable(getattr(mod, a, None))]
+    if missing:
+        return None, "not available yet (uebridge.%s has no %s)" % (name, ", ".join(missing))
+    return mod, ""
+
+
+def local_time(utc: Optional[str], fmt: str = "%Y-%m-%d %H:%M") -> str:
+    """'2026-12-09T21:00:00Z' -> local time text; unparsable input comes back unchanged."""
+    if not utc:
+        return ""
+    try:
+        t = datetime.datetime.strptime(utc, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+        return t.astimezone().strftime(fmt)
+    except (ValueError, TypeError):
+        return str(utc)
+
+
+def scene_take_names() -> List[str]:
+    return [t.Name for t in FBSystem().Scene.Takes if not t.Name.startswith(sc.TEMP_TAKE_PREFIX)]
+
+
+def scene_signature() -> tuple:
+    """Cheap fingerprint of what the take list shows: file name, take names and ranges."""
+    takes = []
+    for t in FBSystem().Scene.Takes:
+        if t.Name.startswith(sc.TEMP_TAKE_PREFIX):
+            continue
+        try:
+            span = sc.take_span(t)
+        except Exception:
+            span = None
+        takes.append((t.Name, span))
+    return FBApplication().FBXFileName or "", tuple(takes)
+
+
+def nearest_existing_folder(path: Optional[str]) -> Optional[str]:
+    d = os.path.dirname(path) if path else None
+    while d and not os.path.isdir(d):
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+    return d
+
+
+# MARK: View objects
+
+@dataclass
+class TakeRow:
+    name: str
+    group: str
+    kind: str = "3P"
+    pair_name: Optional[str] = None
+    pair_problem: Optional[str] = None
+    skip: bool = False
+    checked: bool = False
+    start: int = 0
+    stop: int = 0
+    asset: Optional[str] = None
+    linked: bool = False          # the asset comes from the take's own override
+    problem: Optional[str] = None
+    last_ok: Optional[bool] = None  # None = never exported
+    last_utc: str = ""
+    last_error: str = ""
+
+    @property
+    def range_text(self) -> str:
+        return "%d-%d" % (self.start, self.stop)
+
+    @property
+    def tag_text(self) -> str:
+        return "1P  %s" % self.pair_name if self.kind == "1P" else "3P"
+
+
+@dataclass
+class GroupView:
+    key: str                      # header take name, NO_GROUP for takes before the first header
+    label: str
+    rows: List[TakeRow] = field(default_factory=list)
+    is_1p: bool = False
+    game_path: str = ""
+    placeholder: str = ""
+    family: str = "action"
+    collapsed: bool = False
+
+    def counts(self) -> Tuple[int, int]:
+        rows = [r for r in self.rows if not r.skip]
+        return sum(1 for r in rows if r.checked), len(rows)
+
+
+@dataclass
+class ResultLine:
+    take: str
+    ok: bool
+    text: str
+    fbx: Optional[str] = None
+
+
+# MARK: Model
+
+class BridgeModel:
+    def __init__(self, scene_path_fn: Optional[Callable[[], str]] = None):
+        self.scene_path_fn = scene_path_fn or (lambda: FBApplication().FBXFileName or "")
+        self.scene_path = ""
+        self.cfg: Optional[dict] = None
+        self.data: Optional[dict] = None
+        self.error: Optional[str] = None
+        self.groups: List[GroupView] = []
+        self.rows: Dict[str, TakeRow] = {}
+        self.fps = 0.0
+        self.results: List[ResultLine] = []
+        self.status = ""
+        self._pending: List[Callable[[dict], None]] = []
+
+    # MARK: Load
+
+    def reload(self) -> None:
+        """Flush pending edits, then re-read the scene's takes and its data file. Never raises."""
+        err = self.flush()
+        self.scene_path = self.scene_path_fn() or ""
+        self.error, self.cfg, self.groups, self.rows = None, None, [], {}
+        try:
+            self.fps = scene_fps()
+        except Exception:
+            self.fps = 0.0
+        if err:
+            self.error = "Could not save the window's changes: %s" % err
+            return
+        if not self.scene_path:
+            self.error = "The scene was never saved; save it inside the project first"
+            return
+        try:
+            self.cfg = pj.config_for_scene(self.scene_path)
+            names = scene_take_names()
+            exportable = [t.name for t in parse_takes(names) if not t.is_header and not t.skip]
+            cfg, data, jobs = batch.plan(self.scene_path, only=exportable)
+            self.cfg, self.data = cfg, data
+            self._build(names, jobs)
+        except BridgeError as e:
+            self.error = str(e)
+            self.groups, self.rows = [], {}
+        except Exception:
+            self.error = "Unexpected error while reading the scene:\n" + traceback.format_exc()
+            self.groups, self.rows = [], {}
+
+    def _build(self, names, jobs) -> None:
+        cfg, data = self.cfg, self.data
+        infos = parse_takes(names, cfg["pair_suffix"])
+        by_name = {t.name: t for t in infos}
+        jobs_by = {j.take.name: j for j in jobs}
+        spans = {}
+        for n in names:
+            t = sc.find_take(n)
+            spans[n] = sc.take_span(t) if t is not None else (0, 0)
+        groups: Dict[str, GroupView] = {}
+        order: List[GroupView] = []
+
+        def group_for(key, label):
+            if key not in groups:
+                g = GroupView(key=key, label=label)
+                groups[key] = g
+                order.append(g)
+            return groups[key]
+
+        for ti in infos:
+            if ti.is_header:
+                group_for(ti.name, ti.group_label)
+                continue
+            g = group_for(ti.group or NO_GROUP, ti.group_label or NO_GROUP_LABEL)
+            entry = data["takes"].get(ti.name) or {}
+            row = TakeRow(name=ti.name, group=g.key, kind=ti.kind, pair_name=ti.pair_name, skip=ti.skip)
+            row.start, row.stop = spans.get(ti.name, (0, 0))
+            row.checked = (not ti.skip) and bool(entry.get("checked", True))
+            row.linked = bool(entry.get("asset"))
+            if ti.kind == "1P":
+                pair = by_name.get(ti.pair_name)
+                if pair is None or pair.is_header:
+                    row.pair_problem = "no third-person take %r in the scene" % ti.pair_name
+                elif spans.get(pair.name) != (row.start, row.stop):
+                    ps = spans.get(pair.name, (0, 0))
+                    row.pair_problem = "range %d-%d, its 3P take %r is %d-%d" % (row.start, row.stop, pair.name, ps[0], ps[1])
+            job = jobs_by.get(ti.name)
+            if ti.skip:
+                row.problem = None
+            elif job is not None:
+                row.asset = job.asset
+                row.problem = "; ".join(job.problems) or None
+            hist = entry.get("history") or []
+            if hist:
+                last = hist[-1]
+                row.last_ok = bool(last.get("ok"))
+                row.last_utc = last.get("utc") or ""
+                row.last_error = last.get("error") or ""
+            g.rows.append(row)
+            self.rows[row.name] = row
+
+        for g in order:
+            self._fill_group(g)
+        self.groups = order
+
+    def _fill_group(self, g: GroupView) -> None:
+        data = self.data
+        mirror = mirror_group_label(g.label) if g.key else None
+        g.is_1p = bool(mirror) or any(r.kind == "1P" for r in g.rows)
+        g.collapsed = bool((data["ui"].get("collapsed") or {}).get(g.key, False))
+        if g.key == NO_GROUP:
+            g.game_path = data.get("default_game_path") or ""
+            g.placeholder = "%s/... (the default game folder)" % self.cfg["game_root"]
+            return
+        own = data["groups"].get(g.key) or {}
+        g.game_path = own.get("game_path") or ""
+        mirror_settings = self._mirror_settings(mirror)
+        g.family = own.get("family") or mirror_settings.get("family") or "action"
+        fallback = mirror_settings.get("game_path") or data.get("default_game_path") or ""
+        g.placeholder = ("%s (falls back to)" % fallback) if fallback else "%s/... (required)" % self.cfg["game_root"]
+
+    def _mirror_settings(self, mirror_label: Optional[str]) -> dict:
+        if not mirror_label:
+            return {}
+        for g in self.groups_by_label(mirror_label):
+            return self.data["groups"].get(g) or {}
+        return {}
+
+    def groups_by_label(self, label: str) -> List[str]:
+        return [n for n in scene_take_names() if is_header(n) and n.strip().strip("=").strip() == label]
+
+    def group(self, key: str) -> Optional[GroupView]:
+        for g in self.groups:
+            if g.key == key:
+                return g
+        return None
+
+    # MARK: Edits
+
+    def _edit(self, op: Callable[[dict], None]) -> None:
+        if self.data is None:
+            return
+        op(self.data)
+        self._pending.append(op)
+
+    @property
+    def dirty(self) -> bool:
+        return bool(self._pending)
+
+    def flush(self) -> Optional[str]:
+        """Write queued edits onto a fresh load of the data file. Returns an error text, None when fine."""
+        if not self._pending or not self.scene_path:
+            self._pending.clear()
+            return None
+        try:
+            disk = sf.load(self.scene_path)
+            for op in self._pending:
+                op(disk)
+            sf.save(self.scene_path, disk)
+        except BridgeError as e:
+            return str(e)
+        except OSError as e:
+            return "could not write %s: %s" % (sf.path_for(self.scene_path), e)
+        self._pending.clear()
+        self.data = disk
+        return None
+
+    def check_game_folder(self, text: str) -> Tuple[Optional[str], Optional[str]]:
+        """(clean folder, None) or (None, reason). An empty text is a valid 'not set'."""
+        t = (text or "").strip().replace("\\", "/").rstrip("/")
+        if not t:
+            return "", None
+        root = self.cfg["game_root"].rstrip("/") if self.cfg else "/Game"
+        if t != root and not t.startswith(root + "/"):
+            return None, "must start with %s/" % root
+        try:
+            pj.relative_game_path(self.cfg, t + "/X")
+        except BridgeError as e:
+            return None, str(e)
+        return t, None
+
+    def set_group_folder(self, key: str, text: str) -> Optional[str]:
+        """Group's game folder (NO_GROUP: the default game folder). Returns an error text when refused."""
+        folder, err = self.check_game_folder(text)
+        if err:
+            return err
+        if key == NO_GROUP:
+            self._edit(lambda d: d.__setitem__("default_game_path", folder))
+        else:
+            self._edit(lambda d: d["groups"].setdefault(key, {}).__setitem__("game_path", folder))
+        return None
+
+    def set_default_game_path(self, text: str) -> Optional[str]:
+        return self.set_group_folder(NO_GROUP, text)
+
+    def set_group_family(self, key: str, family: str) -> None:
+        if key == NO_GROUP or family not in FAMILIES:
+            return
+        self._edit(lambda d: d["groups"].setdefault(key, {}).__setitem__("family", family))
+        g = self.group(key)
+        if g:
+            g.family = family
+
+    def set_prefix(self, text: str) -> None:
+        p = (text or "").strip()
+        self._edit(lambda d: d.__setitem__("prefix", p))
+
+    def set_collapsed(self, key: str, collapsed: bool) -> None:
+        self._edit(lambda d: d["ui"].setdefault("collapsed", {}).__setitem__(key, bool(collapsed)))
+        g = self.group(key)
+        if g:
+            g.collapsed = bool(collapsed)
+
+    def set_checked(self, names, checked: bool) -> List[str]:
+        """Skipped ([X]) takes stay unchecked. Returns the names that changed."""
+        changed = []
+        for n in names:
+            row = self.rows.get(n)
+            if row is None or row.skip or row.checked == bool(checked):
+                continue
+            row.checked = bool(checked)
+            changed.append(n)
+            self._edit(lambda d, n=n, v=bool(checked): sf.take_entry(d, n).__setitem__("checked", v))
+        return changed
+
+    def link_asset(self, take: str, asset: Optional[str]) -> Optional[str]:
+        """Set (or with None clear) the take's asset override. Returns an error text when refused."""
+        if take not in self.rows:
+            return "no take named %r" % take
+        if asset:
+            try:
+                pj.relative_game_path(self.cfg, asset)
+            except BridgeError as e:
+                return str(e)
+            asset = pj.package_path(asset)
+        self._edit(lambda d: sf.take_entry(d, take).__setitem__("asset", asset or None))
+        return None
+
+    # MARK: Export
+
+    def exportable_checked(self) -> List[str]:
+        return [r.name for g in self.groups for r in g.rows if r.checked and not r.skip]
+
+    def export(self, names: Optional[List[str]] = None, verify: bool = False, queue: bool = True, progress=None) -> List[ResultLine]:
+        """Export `names` (default: the checked takes). Results land in self.results; never raises."""
+        if (self.scene_path_fn() or "") != self.scene_path:
+            self.reload()
+            self.results = [ResultLine("", False, "The scene changed; the list was reloaded. Check it and export again.")]
+            return self.results
+        err = self.flush()
+        if err:
+            self.results = [ResultLine("", False, "Could not save the window's changes: %s" % err)]
+            return self.results
+        if self.error:
+            self.results = [ResultLine("", False, self.error)]
+            return self.results
+        if names is None:
+            names = self.exportable_checked()
+        names = [n for n in names if n in self.rows and not self.rows[n].skip]
+        if not names:
+            self.results = [ResultLine("", False, "Nothing to export: no take is checked")]
+            return self.results
+        lines = []
+        try:
+            cfg, data, jobs = batch.plan(self.scene_path, only=names)
+            self.data = data
+            res = batch.run(cfg, data, jobs, self.scene_path, progress=progress, verify=verify, queue=queue)
+            for job, r in res:
+                if r.ok:
+                    text = "%s   ok   %.2f s   %d frames" % (job.take.name, r.seconds, r.frame_count)
+                    if job.verify_message:
+                        text += "   " + job.verify_message
+                else:
+                    text = "%s   FAILED: %s" % (job.take.name, (r.error or "failed").strip())
+                lines.append(ResultLine(job.take.name, bool(r.ok), text, job.fbx))
+        except BridgeError as e:
+            lines.append(ResultLine("", False, str(e)))
+        except Exception:
+            lines.append(ResultLine("", False, "Unexpected error: " + traceback.format_exc()))
+        self.results = lines
+        self.reload()
+        return lines
+
+    # MARK: Game list
+
+    def game_animations(self) -> Tuple[List[dict], str, Optional[str]]:
+        """(entries with 'take' and 'fbx_time' added, source line, error text)."""
+        if not self.cfg:
+            return [], "", self.error or "no project"
+        try:
+            entries = pj.list_game_animations(self.cfg)
+            idx = pj.index_path(self.cfg)
+            if os.path.isfile(idx):
+                written = (pj.read_json(idx, {}) or {}).get("written_utc")
+                source = "from Unreal's index, written %s" % (local_time(written) or "(no time)")
+            else:
+                source = "file names only: Unreal has not written an index yet"
+        except BridgeError as e:
+            return [], "", str(e)
+        by_asset = {}
+        for r in self.rows.values():
+            if r.asset:
+                by_asset.setdefault(r.asset.lower(), r.name)
+        for e in entries:
+            e["take"] = by_asset.get(e["asset"].lower())
+            e["fbx_time"] = ""
+            if e.get("fbx_exists"):
+                try:
+                    e["fbx_time"] = datetime.datetime.fromtimestamp(os.path.getmtime(e["fbx"])).strftime("%Y-%m-%d %H:%M")
+                except OSError:
+                    pass
+        return entries, source, None
+
+    def import_entries(self, entries: List[dict]) -> List[str]:
+        mod, why = optional_module("importer", IMPORTER_ATTRS)
+        if mod is None:
+            return ["Import " + why]
+        lines = []
+        for e in entries:
+            if not e.get("fbx_exists"):
+                lines.append("%s: no FBX on disk" % e.get("asset"))
+                continue
+            try:
+                r = mod.import_fbx_as_take(e["fbx"])
+            except Exception as ex:  # the contract says it never raises; a half-written module might
+                lines.append("%s: import failed: %s" % (e["asset"], ex))
+                continue
+            lines.append(format_import(e["asset"], r))
+        self.reload()
+        return lines
+
+    # MARK: First person
+
+    def camera_status(self) -> str:
+        mod, why = optional_module("camera", CAMERA_ATTRS)
+        if mod is None:
+            return "Camera control: " + why
+        if self.error:
+            return "Camera control: (no scene)"
+        try:
+            rig = mod.find_rig()
+        except BridgeError as e:
+            return "Camera control: %s" % e
+        except Exception as e:
+            return "Camera control: could not check: %s" % e
+        if rig is None:
+            return "Camera control: missing (no camera_CTRL in the scene)"
+        missing = [k for k, v in rig.items() if v is None and k not in ("character", "ns")]
+        return "Camera control: present" + (" (missing parts: %s)" % ", ".join(missing) if missing else "")
+
+    def ensure_camera(self) -> str:
+        mod, why = optional_module("camera", CAMERA_ATTRS)
+        if mod is None:
+            return "Camera control " + why
+        if not self.cfg:
+            return "No project: %s" % self.error
+        try:
+            rep = mod.ensure_camera_rig(self.cfg.get("camera") or {})
+        except BridgeError as e:
+            return "Camera control not changed: %s" % e
+        except Exception:
+            return "Camera control failed: " + traceback.format_exc()
+        parts = []
+        for k in ("created", "updated"):
+            if rep.get(k):
+                parts.append("%s: %s" % (k, ", ".join(rep[k])))
+        parts.append("unchanged: %d" % len(rep.get("unchanged") or []))
+        return "Camera control done. " + "; ".join(parts)
+
+    def make_twins(self, takes: List[str]) -> List[str]:
+        mod, why = optional_module("importer", IMPORTER_ATTRS)
+        if mod is None:
+            return ["1P twin " + why]
+        if not takes:
+            return ["Select takes on the Export tab first"]
+        lines = []
+        for t in takes:
+            try:
+                twin, msg = mod.make_twin(t, self.cfg)
+                lines.append("%s -> %s%s" % (t, twin, (": " + msg) if msg else ""))
+            except BridgeError as e:
+                lines.append("%s: %s" % (t, e))
+            except Exception as e:
+                lines.append("%s: failed: %s" % (t, e))
+        self.reload()
+        return lines
+
+
+def game_folder_to_dir(cfg: dict, folder: str) -> str:
+    """'/Game/A/B' -> '<content_dir_abs>/A/B' (the folder may not exist)."""
+    root = cfg["game_root"].rstrip("/")
+    rel = folder.strip().rstrip("/")[len(root):].strip("/") if folder and folder.startswith(root) else ""
+    return pj.norm(os.path.join(cfg["content_dir_abs"], *[p for p in rel.split("/") if p]))
+
+
+def dir_to_game_folder(cfg: dict, path: str) -> Optional[str]:
+    """'<content_dir_abs>/A/B' -> '/Game/A/B'; None when the folder is not below Content."""
+    base = os.path.normcase(os.path.abspath(cfg["content_dir_abs"]))
+    full = os.path.normcase(os.path.abspath(path))
+    if full == base:
+        return cfg["game_root"].rstrip("/")
+    if not full.startswith(base + os.sep):
+        return None
+    rel = os.path.abspath(path)[len(base) + 1:].replace("\\", "/")
+    return cfg["game_root"].rstrip("/") + "/" + rel
+
+
+def format_import(asset: str, r) -> str:
+    if not getattr(r, "ok", False):
+        return "%s: import failed: %s" % (asset, getattr(r, "error", None) or getattr(r, "message", None) or "unknown error")
+    text = "%s -> take %r, %s-%s" % (asset, getattr(r, "take_name", "?"), getattr(r, "start", "?"), getattr(r, "stop", "?"))
+    worst = getattr(r, "worst_cm", None)
+    if worst is not None:
+        text += ", worst deviation %.3f cm" % worst
+        if getattr(r, "worst_joint", None):
+            text += " (%s)" % r.worst_joint
+    secs = getattr(r, "seconds", None)
+    if secs:
+        text += ", %.1f s" % secs
+    msg = getattr(r, "message", None)
+    if msg:
+        text += "; " + msg
+    return text
