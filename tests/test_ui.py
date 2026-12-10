@@ -36,6 +36,7 @@ def _win():
     _app()
     w = uw.BridgeWindow(None)
     w.confirm = lambda text: False
+    w.send_cb.setChecked(False)  # never reach a real Unreal from a test (setChecked does not write the user's setting)
     return w
 
 
@@ -406,6 +407,45 @@ def uir_twin_follow(ctx):
     return "%s | %s | %d keys | %s | spins %s" % (lines[0][-60:], lines2[0][-110:], keys, lines3, vals)
 
 
+def uir_face_tab(ctx):
+    """The Face tab on the rig copy: add the board, reset a moved and a keyed control, select, remove."""
+    from test_face import _face_project
+    from uebridge import face
+    root = _face_project(ctx)
+    open_in_project(ctx, root)
+    w = _win()
+    assert w.face_btn.isEnabled(), w.face_btn.toolTip()
+    assert "Board: not in this scene" in w.face_status.text(), w.face_status.text()
+    assert "face_CTRL" in w.face_help.text(), w.face_help.text()
+    lines = w.ensure_face()
+    assert lines and lines[0].ok and "Face done" in lines[0].text, [l.text for l in lines]
+    assert "Board: present" in w.face_status.text(), w.face_status.text()
+    p = face.find_face_rig()
+    p["controls"]["brows"].Translation = FBVector3d(1.0, -1.5, 0.0)
+    jaw = p["controls"]["jaw"].Translation
+    jaw.SetAnimated(True)
+    fc = jaw.GetAnimationNode().Nodes[1].FCurve
+    fc.KeyAdd(FBTime(0, 0, 0, 0), -2.0)
+    FBPlayerControl().Goto(FBTime(0, 0, 0, 5))
+    FBSystem().Scene.Evaluate()
+    reset = w.reset_face_controls()
+    assert reset[0].ok and "Reset" in reset[0].text, [l.text for l in reset]
+    assert all(abs(v) < 1e-9 for v in p["controls"]["brows"].Translation), list(p["controls"]["brows"].Translation)
+    keys = {k.Time.GetFrame(): k.Value for k in fc.Keys}
+    assert keys == {0: -2.0, 5: 0.0}, "jaw keys after reset %s" % keys
+    brows_node = p["controls"]["brows"].Translation.GetAnimationNode()
+    assert brows_node is None or not any(len(n.FCurve.Keys) for n in brows_node.Nodes), "unkeyed control got a key"
+    sel = w.select_face_controls()
+    assert sel[0].ok and all(m.Selected for m in p["controls"].values()) and p["ctrl"].Selected, [l.text for l in sel]
+    assert w.remove_face() == [] and face.find_face_rig() is not None, "removed without confirmation"
+    w.confirm = lambda text: True
+    gone = w.remove_face()
+    assert gone[0].ok and face.find_face_rig() is None, [l.text for l in gone]
+    assert "Board: not in this scene" in w.face_status.text(), w.face_status.text()
+    _close(w)
+    return "%s | %s | %s | %s" % (lines[0].text, reset[0].text, sel[0].text, gone[0].text)
+
+
 def all_tests() -> list:
     return [
         ("F1:UI1:list_folder", "F1", ui1_list_and_folder),
@@ -417,4 +457,5 @@ def all_tests() -> list:
         ("F1:UI7:reopen", "F1", ui7_reopen),
         ("real:UIr:export", "real", uir_real_export),
         ("real:UIr:twin_follow", "real", uir_twin_follow),
+        ("rig:UIr:face_tab", "rig", uir_face_tab),
     ]

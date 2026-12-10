@@ -6,6 +6,7 @@ file and saves, so other data in that file (written by a batch run or by hand) i
 import datetime
 import importlib
 import os
+import time
 import traceback
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
@@ -16,6 +17,7 @@ from uebridge import batch
 from uebridge import project as pj
 from uebridge import scene as sc
 from uebridge import scenefile as sf
+from uebridge import unreal_link
 from uebridge.export import scene_fps
 from uebridge.takes import is_header, mirror_group_label, parse_takes
 
@@ -27,6 +29,8 @@ NO_GROUP_LABEL = "(no group)"
 FAMILIES = ("action", "bob")
 CAMERA_ATTRS = ("find_rig", "ensure_camera_rig")
 IMPORTER_ATTRS = ("import_fbx_as_take", "make_twin")
+FACE_ATTRS = ("find_face_rig", "ensure_face_rig", "remove_face_rig", "shapes_status", "reset_controls", "select_controls")
+NO_FACE_BLOCK = "This project has no face block"
 
 
 # MARK: Helpers
@@ -45,6 +49,12 @@ def optional_module(name: str, attrs=()) -> Tuple[Optional[object], str]:
     if missing:
         return None, "not available yet (uebridge.%s has no %s)" % (name, ", ".join(missing))
     return mod, ""
+
+
+def face_names_text(names: List[str], cap: int = 6) -> str:
+    """'a, b, c' with at most `cap` names, then '+N'."""
+    text = ", ".join(names[:cap])
+    return text + (" +%d" % (len(names) - cap) if len(names) > cap else "")
 
 
 def local_time(utc: Optional[str], fmt: str = "%Y-%m-%d %H:%M") -> str:
@@ -157,6 +167,13 @@ class BridgeModel:
         self.results: List[ResultLine] = []
         self.status = ""
         self._pending: List[Callable[[dict], None]] = []
+        # Tests replace it; None = unreal_link.send looked up at call time.
+        self.unreal_send: Optional[Callable] = None
+        self.pending_link = None                       # a background (headless) import still running
+        self._link_takes: Dict[str, str] = {}          # take -> asset sent to Unreal by the last export
+        self._link_base: List[str] = []                # result texts before the Unreal outcome was added
+        self._link_cfg: dict = {}
+        self._link_t0 = 0.0
 
     # MARK: Load
 
@@ -385,8 +402,13 @@ class BridgeModel:
     def exportable_checked(self) -> List[str]:
         return [r.name for g in self.groups for r in g.rows if r.checked and not r.skip]
 
-    def export(self, names: Optional[List[str]] = None, verify: bool = False, queue: bool = True, progress=None) -> List[ResultLine]:
-        """Export `names` (default: the checked takes). Results land in self.results; never raises."""
+    def export(self, names: Optional[List[str]] = None, verify: bool = False, queue: bool = True, progress=None,
+               send: bool = False, allow_headless: bool = True, wait: bool = True) -> List[ResultLine]:
+        """Export `names` (default: the checked takes). Results land in self.results; never raises.
+
+        send: after the export, Unreal imports the queued clips (unreal_link.send). wait=False: a background import is only
+        started; it is left in self.pending_link for the caller to finish with finish_unreal()."""
+        self._link_takes, self._link_base, self.pending_link = {}, [], None
         if (self.scene_path_fn() or "") != self.scene_path:
             self.reload()
             self.results = [ResultLine("", False, "The scene changed; the list was reloaded. Check it and export again.")]
@@ -409,9 +431,13 @@ class BridgeModel:
             cfg, data, jobs = batch.plan(self.scene_path, only=names)
             self.data = data
             res = batch.run(cfg, data, jobs, self.scene_path, progress=progress, verify=verify, queue=queue)
+            if queue:
+                self._link_takes = {job.take.name: pj.package_path(job.asset) for job, r in res if r.ok and job.asset}
             for job, r in res:
                 if r.ok:
                     text = "%s   ok   %.2f s   %d frames" % (job.take.name, r.seconds, r.frame_count)
+                    if job.face_curves:
+                        text += "   face: %d curves (%s)" % (len(job.face_curves), face_names_text(job.face_curves))
                     if job.verify_message:
                         text += "   " + job.verify_message
                     if r.warnings:
@@ -424,8 +450,59 @@ class BridgeModel:
         except Exception:
             lines.append(ResultLine("", False, "Unexpected error: " + traceback.format_exc()))
         self.results = lines
+        if send and self._link_takes:
+            self._link_base = [l.text for l in lines]
+            self._link_cfg, self._link_t0 = cfg, time.time()
+            link = self._send_unreal(cfg, allow_headless, wait)
+            if getattr(link, "proc", None) is not None:
+                self.pending_link = link
+            self.apply_unreal(link)
         self.reload()
+        return self.results
+
+    # MARK: Unreal
+
+    def _send_unreal(self, cfg: dict, allow_headless: bool, wait: bool):
+        fn = self.unreal_send or unreal_link.send
+        try:
+            return fn(cfg, list(self._link_takes.values()), allow_headless=allow_headless, wait=wait)
+        except Exception as e:
+            return unreal_link.LinkResult("error", message="Sending to Unreal failed: %s" % e)
+
+    def apply_unreal(self, link) -> List[ResultLine]:
+        """Add the Unreal outcome to the last export's result lines (each sent take + one summary line)."""
+        lines = []
+        for line, base in zip(self.results, self._link_base):
+            asset = self._link_takes.get(line.take) if line.take else None
+            if asset is None:
+                lines.append(ResultLine(line.take, line.ok, base, line.fbx))
+                continue
+            if link.how in ("editor", "headless") and getattr(link, "proc", None) is None:
+                ok, err = (link.per_asset or {}).get(asset, (False, unreal_link.NO_REPORT))
+                suffix = "; Unreal: imported" if ok else "; Unreal: FAILED: %s" % err
+            elif getattr(link, "proc", None) is not None:
+                suffix = "; Unreal: importing in the background..."
+            elif link.how == "error":
+                suffix = "; Unreal: FAILED: see below"
+            else:
+                suffix = "; Unreal: waiting in the queue"
+            lines.append(ResultLine(line.take, line.ok, base + suffix, line.fbx))
+        failed = link.how == "error" or any(not ok for ok, _e in (link.per_asset or {}).values())
+        lines.append(ResultLine("", not failed, "Unreal: " + (link.message or link.how)))
+        self.results = lines
         return lines
+
+    def finish_unreal(self, timeout: bool = False) -> Optional[List[ResultLine]]:
+        """Poll the background import: None while it runs (and not `timeout`), else the updated result lines."""
+        link = self.pending_link
+        if link is None:
+            return None
+        if link.proc.poll() is None and not timeout:
+            return None
+        self.pending_link = None
+        done = unreal_link.finish_headless(self._link_cfg, link.proc, link.since_utc, list(self._link_takes.values()),
+                                           self._link_t0)
+        return self.apply_unreal(done)
 
     # MARK: Game list
 
@@ -597,6 +674,101 @@ class BridgeModel:
                                                          smooth_frames=smooth_frames)))
         self.reload()
         return lines
+
+    # MARK: Face
+
+    def has_face_block(self) -> bool:
+        return isinstance((self.cfg or {}).get("face"), dict)
+
+    def _face(self):
+        """(face module, None) or (None, [ResultLine]) saying why the face actions cannot run."""
+        if not self.cfg:
+            return None, [ResultLine("", False, "No project: %s" % self.error)]
+        if not self.has_face_block():
+            return None, [ResultLine("", False, NO_FACE_BLOCK)]
+        mod, why = optional_module("face", FACE_ATTRS)
+        if mod is None:
+            return None, [ResultLine("", False, "Face " + why)]
+        return mod, None
+
+    def face_status(self) -> str:
+        if not self.has_face_block():
+            return NO_FACE_BLOCK
+        mod, why = optional_module("face", FACE_ATTRS)
+        if mod is None:
+            return "Face " + why
+        lines = list(mod.shapes_status(self.cfg))
+        try:
+            board = "present" if mod.find_face_rig() is not None else "not in this scene"
+        except Exception as e:
+            board = "could not check: %s" % e
+        return "\n".join(lines + ["Board: " + board])
+
+    def face_help(self) -> str:
+        ctrl = "face_CTRL"
+        mod, _why = optional_module("face_math", ("load_spec",))
+        if mod is not None and self.has_face_block():
+            try:
+                ctrl = mod.load_spec(self.cfg)["board"].get("ctrl") or ctrl
+            except Exception:
+                pass
+        return "Move the controls on the board next to the head. Fine detail: properties of %s." % ctrl
+
+    def ensure_face(self) -> List[ResultLine]:
+        mod, err = self._face()
+        if mod is None:
+            return err
+        try:
+            rep = mod.ensure_face_rig(self.cfg)
+        except BridgeError as e:
+            return [ResultLine("", False, "Face not changed: %s" % e)]
+        except Exception:
+            return [ResultLine("", False, "Face failed: " + traceback.format_exc())]
+        warn = [l for k in ("shapes", "notes") for l in rep.get(k) or [] if l.startswith("WARNING")]
+        out = [ResultLine("", not warn, "Face done: %d created, %d updated, %d unchanged" % (
+            len(rep.get("created") or []), len(rep.get("updated") or []), len(rep.get("unchanged") or [])))]
+        out += [ResultLine("", False, l) for l in warn]
+        out += [ResultLine("", True, l) for l in rep.get("notes") or [] if not l.startswith("WARNING")]
+        return out
+
+    def reset_face_controls(self) -> List[ResultLine]:
+        mod, err = self._face()
+        if mod is None:
+            return err
+        try:
+            changed = mod.reset_controls()
+        except BridgeError as e:
+            return [ResultLine("", False, str(e))]
+        except Exception:
+            return [ResultLine("", False, "Reset failed: " + traceback.format_exc())]
+        if not changed:
+            return [ResultLine("", True, "Every face control was already at 0 on this frame")]
+        keyed = sum(1 for c in changed if c.endswith("(keyed)"))
+        return [ResultLine("", True, "Reset %d face controls on this frame (%d of them keyed)" % (len(changed), keyed))]
+
+    def select_face_controls(self) -> List[ResultLine]:
+        mod, err = self._face()
+        if mod is None:
+            return err
+        try:
+            n = mod.select_controls()
+        except BridgeError as e:
+            return [ResultLine("", False, str(e))]
+        except Exception:
+            return [ResultLine("", False, "Select failed: " + traceback.format_exc())]
+        return [ResultLine("", True, "Selected %d face controls" % n)]
+
+    def remove_face(self) -> List[ResultLine]:
+        mod, err = self._face()
+        if mod is None:
+            return err
+        try:
+            removed = mod.remove_face_rig()
+        except Exception:
+            return [ResultLine("", False, "Remove failed: " + traceback.format_exc())]
+        if not removed:
+            return [ResultLine("", True, "There is no face board in this scene")]
+        return [ResultLine("", True, "Face board removed (%d objects); the shapes on the meshes stay" % len(removed))]
 
 
 def game_folder_to_dir(cfg: dict, folder: str) -> str:

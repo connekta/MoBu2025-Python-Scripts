@@ -3,6 +3,7 @@
 All MotionBuilder calls happen on the main thread: an export pumps QApplication.processEvents() from its progress callback.
 """
 import os
+import time
 from typing import Dict, List, Optional
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -17,6 +18,10 @@ SAVE_DELAY_MS = 500
 WATCH_MS = 1000
 HELP_1P = ("Key camera_CTRL. Look through Camera_1P. Takes named <name>_1P export their camera as curves; "
            "their 3P take must have the same range.")
+LINK_POLL_MS = 500
+LINK_TIMEOUT_S = 300.0      # s a background import may take before it is stopped
+SEND_TIP = "After the export, the open Unreal editor of this project imports the clips. Nothing runs in Unreal at other times."
+HEADLESS_TIP = ("Starts Unreal without a window for the import, about 10-20 seconds. Never while an editor is open.")
 VERIFY_TIP = ("Compares every joint on every frame of the written file with the live scene.\n"
               "About doubles the export time. A file that differs is kept as <name>.fbx.rejected.")
 
@@ -31,6 +36,17 @@ QTreeWidget::item { padding: 1px 0px; }
 """ % {"dim": DIM, "red": RED}
 
 _window = None
+
+
+def _settings() -> QtCore.QSettings:
+    return QtCore.QSettings("UEBridge", "UEBridge")
+
+
+def _setting_bool(key: str, default: bool) -> bool:
+    v = _settings().value(key, default)
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes")
+    return bool(v)
 
 
 # MARK: Helpers
@@ -216,6 +232,10 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self._watch.setInterval(WATCH_MS)
         self._watch.timeout.connect(self.check_scene)
         self._watch.start()
+        self._link_timer = QtCore.QTimer(self)
+        self._link_timer.setInterval(LINK_POLL_MS)
+        self._link_timer.timeout.connect(self.poll_unreal)
+        self._link_started = 0.0
         self.refresh()
 
     # MARK: Build
@@ -252,6 +272,7 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.tabs.addTab(self._build_export_tab(), "Export")
         self.tabs.addTab(self._build_game_tab(), "Game")
         self.tabs.addTab(self._build_1p_tab(), "First person")
+        self.tabs.addTab(self._build_face_tab(), "Face")
         self.tabs.currentChanged.connect(self._tab_changed)
         self.message = QtWidgets.QLabel()
         self.message.setObjectName("message")
@@ -317,12 +338,25 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.queue_cb = QtWidgets.QCheckBox("Queue for Unreal")
         self.queue_cb.setChecked(True)
         self.queue_cb.setToolTip("Add every exported take to Unreal's import queue")
+        # Per-user options in QSettings; `clicked` (user only) writes them, so code and tests calling setChecked never do.
+        self.send_cb = QtWidgets.QCheckBox("Send to Unreal")
+        self.send_cb.setToolTip(SEND_TIP)
+        self.send_cb.setChecked(_setting_bool("export/send_to_unreal", True))
+        self.send_cb.clicked.connect(lambda v: _settings().setValue("export/send_to_unreal", bool(v)))
+        self.headless_cb = QtWidgets.QCheckBox("Import in the background when Unreal is closed")
+        self.headless_cb.setToolTip(HEADLESS_TIP)
+        self.headless_cb.setChecked(_setting_bool("export/headless_import", True))
+        self.headless_cb.clicked.connect(lambda v: _settings().setValue("export/headless_import", bool(v)))
+        self.send_cb.toggled.connect(self.headless_cb.setEnabled)
+        self.headless_cb.setEnabled(self.send_cb.isChecked())
         self.export_btn = QtWidgets.QPushButton("Export checked")
         self.export_btn.setObjectName("primary")
         self.export_btn.setToolTip("Export every checked take (right-click a take to export only that one)")
         self.export_btn.clicked.connect(lambda: self.export_takes(None))
         run.addWidget(self.verify_cb)
         run.addWidget(self.queue_cb)
+        run.addWidget(self.send_cb)
+        run.addWidget(self.headless_cb)
         run.addStretch(1)
         run.addWidget(self.export_btn)
         lay.addLayout(run)
@@ -433,6 +467,37 @@ class BridgeWindow(QtWidgets.QMainWindow):
         help_lab.setObjectName("dim")
         help_lab.setWordWrap(True)
         lay.addWidget(help_lab)
+        lay.addStretch(1)
+        return w
+
+    def _build_face_tab(self) -> QtWidgets.QWidget:
+        w = QtWidgets.QWidget()
+        lay = QtWidgets.QVBoxLayout(w)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+        self.face_status = QtWidgets.QLabel()
+        self.face_status.setWordWrap(True)
+        self.face_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.face_status)
+        self.face_btn = QtWidgets.QPushButton("Add / update face")
+        self.face_btn.clicked.connect(self.ensure_face)
+        self.face_reset_btn = QtWidgets.QPushButton("Reset controls on this frame")
+        self.face_reset_btn.clicked.connect(self.reset_face_controls)
+        self.face_select_btn = QtWidgets.QPushButton("Select all face controls")
+        self.face_select_btn.clicked.connect(self.select_face_controls)
+        self.face_remove_btn = QtWidgets.QPushButton("Remove face board")
+        self.face_remove_btn.clicked.connect(self.remove_face)
+        for b in (self.face_btn, self.face_reset_btn, self.face_select_btn, self.face_remove_btn):
+            b.setMinimumHeight(28)
+            lay.addWidget(b, 0, Qt.AlignmentFlag.AlignLeft)
+        self.face_result = QtWidgets.QLabel()
+        self.face_result.setWordWrap(True)
+        self.face_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(self.face_result)
+        self.face_help = QtWidgets.QLabel()
+        self.face_help.setObjectName("dim")
+        self.face_help.setWordWrap(True)
+        lay.addWidget(self.face_help)
         lay.addStretch(1)
         return w
 
@@ -598,7 +663,27 @@ class BridgeWindow(QtWidgets.QMainWindow):
                 self.follow_rot.setValue(int(round(float(key[1]) * 100)))
                 self.follow_smooth.setValue(int(key[2]))
         self.cam_status.setText(self.model.camera_status())
+        self._update_face()
         self._game_selection_changed()
+
+    def _update_face(self) -> None:
+        face, face_why = m.optional_module("face", m.FACE_ATTRS)
+        has = self.model.has_face_block() and not self.model.error
+        why = (m.NO_FACE_BLOCK if not self.model.has_face_block() else
+               self.model.error or ("Face " + face_why if face is None else ""))
+        tips = ((self.face_btn, "Write the game's face shapes onto the meshes and build or update the control board. "
+                                "Existing controls, their keys and values are kept."),
+                (self.face_reset_btn, "Set every board control's translation and every fine-detail property to 0 on the "
+                                      "current frame. Only those that already have keys in this take get a key; "
+                                      "nothing else is keyed."),
+                (self.face_select_btn, "Select every board control and the fine-detail control (nothing else), ready to key them all"),
+                (self.face_remove_btn, "Delete the board, its picture and preview wiring. The shapes on the meshes stay; "
+                                       "the controls' keys are deleted with the board."))
+        for b, tip in tips:
+            b.setEnabled(bool(face) and has)
+            b.setToolTip(why or tip)
+        self.face_status.setText(self.model.face_status())
+        self.face_help.setText(self.model.face_help() if self.model.has_face_block() else "")
 
     # MARK: Edits (forwarded to the model)
 
@@ -711,7 +796,7 @@ class BridgeWindow(QtWidgets.QMainWindow):
 
     def export_takes(self, names: Optional[List[str]] = None) -> List[m.ResultLine]:
         """names None = the checked takes. Results go to the result list; nothing raises."""
-        if self._busy:
+        if self._busy or self.model.pending_link is not None:
             return []
         self._save_timer.stop()
         self._busy = True
@@ -732,22 +817,52 @@ class BridgeWindow(QtWidgets.QMainWindow):
             if self._replan:
                 self.model.reload()
                 self._replan = False
-            lines = self.model.export(names, verify=self.verify_cb.isChecked(), queue=self.queue_cb.isChecked(),
-                                      progress=progress)
+            send = self.send_cb.isChecked() and self.queue_cb.isChecked()
+            if send:
+                self.set_status("Sending to Unreal...")
+                QtWidgets.QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                lines = self.model.export(names, verify=self.verify_cb.isChecked(), queue=self.queue_cb.isChecked(),
+                                          progress=progress, send=send, allow_headless=self.headless_cb.isChecked(),
+                                          wait=False)
+            finally:
+                if send:
+                    QtWidgets.QApplication.restoreOverrideCursor()
         finally:
             self._busy = False
-            self.export_btn.setEnabled(True)
+            self.export_btn.setEnabled(self.model.pending_link is None)
             self.tree.setEnabled(True)
+        self._show_results(lines)
+        ok = sum(1 for l in lines if l.ok)
+        self.set_status("Export: %d ok, %d failed" % (ok, len(lines) - ok), error=ok < len(lines))
+        if self.model.pending_link is not None:
+            self.set_status("Importing in the background...")
+            self._link_started = time.time()
+            self._link_timer.start()
+        self.refresh()
+        return lines
+
+    def poll_unreal(self) -> Optional[List[m.ResultLine]]:
+        """QTimer slot while a background import runs: shows its outcome when the process has ended."""
+        timeout = time.time() - self._link_started > LINK_TIMEOUT_S
+        lines = self.model.finish_unreal(timeout=timeout)
+        if lines is None:
+            return None
+        self._link_timer.stop()
+        self.export_btn.setEnabled(True)
+        self._show_results(lines)
+        ok = lines[-1].ok if lines else False
+        self.set_status(lines[-1].text if lines else "", error=not ok)
+        return lines
+
+    def _show_results(self, lines: List[m.ResultLine]) -> None:
+        self.results.clear()
         for line in lines:
             item = QtWidgets.QListWidgetItem(("✔ " if line.ok else "✖ ") + line.text)
             item.setForeground(QtGui.QBrush(QtGui.QColor(GREEN if line.ok else RED)))
             item.setToolTip(line.text if not line.fbx else "%s\n%s" % (line.text, line.fbx))
             item.setData(USER, line.fbx)
             self.results.addItem(item)
-        ok = sum(1 for l in lines if l.ok)
-        self.set_status("Export: %d ok, %d failed" % (ok, len(lines) - ok), error=ok < len(lines))
-        self.refresh()
-        return lines
 
     def _result_selected(self) -> None:
         it = self.results.currentItem()
@@ -918,6 +1033,38 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.refresh()
         return lines
 
+    # MARK: Face
+
+    def _show_face(self, lines) -> List:
+        self.face_result.setText("\n".join(l.text for l in lines))
+        ok = all(l.ok for l in lines)
+        self.face_result.setStyleSheet("" if ok else "color: %s;" % AMBER)
+        self.face_status.setText(self.model.face_status())
+        return lines
+
+    def ensure_face(self) -> List:
+        if not self.face_btn.isEnabled():
+            return []
+        return self._show_face(self.model.ensure_face())
+
+    def reset_face_controls(self) -> List:
+        if not self.face_reset_btn.isEnabled():
+            return []
+        return self._show_face(self.model.reset_face_controls())
+
+    def select_face_controls(self) -> List:
+        if not self.face_select_btn.isEnabled():
+            return []
+        return self._show_face(self.model.select_face_controls())
+
+    def remove_face(self) -> List:
+        if not self.face_remove_btn.isEnabled():
+            return []
+        if not self.confirm("This deletes the face board and every key on its controls.\n"
+                            "The shapes on the meshes stay. Continue?"):
+            return []
+        return self._show_face(self.model.remove_face())
+
     # MARK: Misc
 
     def set_status(self, text: str, error: bool = False) -> None:
@@ -929,6 +1076,7 @@ class BridgeWindow(QtWidgets.QMainWindow):
             event.ignore()
             return
         self._watch.stop()
+        self._link_timer.stop()  # a background import keeps running; its outcome is in Unreal's import_log.json
         self._save_timer.stop()
         err = self.model.flush()
         if err:

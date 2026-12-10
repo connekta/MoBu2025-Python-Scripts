@@ -32,6 +32,7 @@ class BridgeJob:
     stop: int = 0
     problems: List[str] = field(default_factory=list)
     verify_message: Optional[str] = None
+    face_curves: List[str] = field(default_factory=list)  # face curve names written into the file (empty = no face animation)
 
 
 # MARK: Plan
@@ -126,6 +127,22 @@ def _default_curve_provider(cfg: dict) -> Optional[Callable]:
     return provider
 
 
+def _face_curves(cfg: dict, job: BridgeJob, notes: list) -> dict:
+    """The take's face curves ({} without a face block, a face board or face animation); samples the job's take, so call
+    it before the export of that take starts. The caller's SceneGuard restores the current take. notes gets the
+    "posed but not keyed" line (face.curves_for_export), also when no curve is returned."""
+    if not isinstance(cfg.get("face"), dict):
+        return {}
+    try:
+        from uebridge import face
+    except ImportError:
+        return {}
+    if face.find_face_rig() is None:
+        return {}
+    FBSystem().CurrentTake = sc.find_take(job.take.name)
+    return face.curves_for_export(cfg, job.start, job.stop, notes=notes)
+
+
 def _history_entry(job: BridgeJob, res: ExportResult) -> dict:
     entry = {"utc": pj.utc_now(), "ok": bool(res.ok), "fbx": job.fbx, "frames": res.frame_count or (job.stop - job.start + 1),
              "seconds": round(res.seconds, 3), "error": None if res.ok else (res.error or "failed")}
@@ -151,12 +168,28 @@ def _run_one(cfg, job: BridgeJob, joints, scene_path, verify, queue, curve_provi
             return ExportResult(ok=False, path=job.fbx, error="camera curves: %s" % e)
         except Exception:
             return ExportResult(ok=False, path=job.fbx, error="camera curves: " + traceback.format_exc())
+    warnings = []  # face notes + name clashes; added to the result's warnings ("WARNING: ..." on the result line)
+    try:
+        face_curves = _face_curves(cfg, job, warnings)
+    except BridgeError as e:
+        return ExportResult(ok=False, path=job.fbx, error="face curves: %s" % e)
+    except Exception:
+        return ExportResult(ok=False, path=job.fbx, error="face curves: " + traceback.format_exc())
+    if face_curves:
+        curves = dict(curves or {})
+        for name, values in face_curves.items():
+            if name in curves:
+                warnings.append("face curve %s has the name of a camera curve; the face curve was skipped" % name)
+                continue
+            curves[name] = values
+            job.face_curves.append(name)
     sampled = None
     if verify:
         FBSystem().CurrentTake = sc.find_take(job.take.name)
         from uebridge import verify as vf
         sampled = vf.sample_before(joints, job.start, job.stop)
     res = export_take(ExportJob(take_name=job.take.name, path=os.path.normpath(job.fbx), joints=joints, curves=curves))
+    res.warnings.extend(warnings)
     if not res.ok:
         return res
     if verify:

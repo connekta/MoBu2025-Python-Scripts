@@ -1,8 +1,11 @@
 # Runs the UE Bridge tests headless in mobupy.exe. Exit code 0 only when every test passed.
-# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Filter T3] [-RealScenes <folder>] [-TimeoutSec 600]
+# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Filter T3] [-RealScenes <folder>] [-ProjectRoot <folder>] [-TimeoutSec 600]
+# -RealScenes / -ProjectRoot default to the environment variables UEB_REAL_SCENES / UEB_PROJECT_ROOT (no machine paths here).
+# -ProjectRoot: the game project holding Tools/motionbuilder/uebridge_project.json (the face tests read its config and files).
 param(
     [string]$Filter = '',
-    [string]$RealScenes = 'C:\Users\morri\AppData\Local\Temp\claude\s\954966756992\scratchpad\mbwork\scenes',
+    [string]$RealScenes = $(if ($env:UEB_REAL_SCENES) { $env:UEB_REAL_SCENES } else { '' }),
+    [string]$ProjectRoot = $(if ($env:UEB_PROJECT_ROOT) { $env:UEB_PROJECT_ROOT } else { '' }),
     [int]$TimeoutSec = 600
 )
 $ErrorActionPreference = 'Stop'
@@ -23,7 +26,8 @@ $env:MB_CONFIG_DIR = "$out\mbconfig"
 $env:PYTHONDONTWRITEBYTECODE = '1'
 $env:UEB_OUT = $out
 $env:UEB_FILTER = $Filter
-$env:UEB_REAL_SCENES = $(if (Test-Path $RealScenes) { $RealScenes } else { '' })
+$env:UEB_PROJECT_ROOT = $(if ($ProjectRoot -and (Test-Path $ProjectRoot)) { $ProjectRoot } else { '' })
+$env:UEB_REAL_SCENES = $(if ($RealScenes -and (Test-Path $RealScenes)) { $RealScenes } else { '' })
 
 Write-Host "output: $out"
 $sw = [Diagnostics.Stopwatch]::StartNew()
