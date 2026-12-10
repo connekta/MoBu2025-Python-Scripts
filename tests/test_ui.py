@@ -404,15 +404,17 @@ def uir_twin_follow(ctx):
     assert len(lines) == 1 and "re-based from" in lines[0] and "no camera control in this scene" in lines[0], lines
     assert "Attack_01_1P" in [t.Name for t in FBSystem().Scene.Takes], "twin missing without a rig"
     assert "Camera control done" in model.ensure_camera(), "rig build failed"
-    lines2 = model.make_twins(["Attack_02"], 0.3, 0.3, 5, 0.25)
+    lines2 = model.make_twins(["Attack_02"], 0.3, 0.3, 5, 6)
     assert len(lines2) == 1 and "re-based from" in lines2[0] and "follows the head: travel 30 %" in lines2[0], lines2
+    assert "blend back 6 frames" in lines2[0], lines2
     assert sc.find_take("Attack_02_1P").GetLayerCount() == 1, "re-based twin has several layers"
     keys = _base_keys("Attack_02_1P", "camera_CTRL")
     assert keys > 0, "camera_CTRL has no keys in Attack_02_1P"
     assert _base_keys("Attack_02", "camera_CTRL") == 0, "the 3P take's camera_CTRL got keys"
     t_before, r_before = _cam_curve_hashes("Attack_02_1P", "Lcl Translation"), _cam_curve_hashes("Attack_02_1P", "Lcl Rotation")
-    lines3 = model.bake_head_follow(["Attack_02_1P", "Attack_01"], 0.5, 0.5, 3)
+    lines3 = model.bake_head_follow(["Attack_02_1P", "Attack_01"], 0.5, 0.5, 3, 7)
     assert "follows the head: rotation 50 %" in lines3[0] and "position left as baked" in lines3[0], lines3
+    assert "blend back 7 frames" in lines3[0], lines3
     assert "not a first-person take" in lines3[1], lines3
     assert _cam_curve_hashes("Attack_02_1P", "Lcl Translation") == t_before and t_before, "the bake changed the position"
     assert _cam_curve_hashes("Attack_02_1P", "Lcl Rotation") != r_before, "the bake did not change the rotation"
@@ -420,7 +422,21 @@ def uir_twin_follow(ctx):
     assert w.follow_row.isEnabled(), w.follow_row.toolTip()
     vals = (w.follow_pos.value(), w.follow_rot.value(), w.follow_smooth.value(), w.follow_blend.value())
     assert vals == (int(round(fol["amount"] * 100)), int(round(fol["rotation_amount"] * 100)), fol["smooth_frames"],
-                    fol.get("blend_back_s", 0.25)), vals
+                    fol["blend_back_frames"]), vals
+    # the blend back spin box: whole frames 0-300 under "Blend back (frames)"; its value reaches the twin and the bake
+    assert type(w.follow_blend) is QtWidgets.QSpinBox and (w.follow_blend.minimum(), w.follow_blend.maximum()) == (0, 300)
+    labels = [c.text() for c in w.follow_row.findChildren(QtWidgets.QLabel)]
+    assert "Blend back (frames)" in labels, labels
+    seen = {}
+    w.follow_blend.setValue(11)
+    w.model.make_twins = lambda takes, *nums: seen.setdefault("twin", nums) and []
+    w.model.bake_head_follow = lambda takes, *nums: seen.setdefault("bake", nums) and []
+    w.twin_btn.setEnabled(True)  # the buttons' own conditions (takes selected) are not what this checks
+    w.make_twins()
+    w.follow_row.setEnabled(True)
+    w.follow_btn.setEnabled(True)
+    w.bake_head_follow()
+    assert seen.get("twin", ())[3:] == (11,) and seen.get("bake", ())[3:] == (11,), seen
     _close(w)
     model.cfg["camera"]["follow"]["rebase"] = False
     lines4 = model.make_twins(["Emote_SwordPoint"])

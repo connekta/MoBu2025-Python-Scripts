@@ -378,15 +378,49 @@ def r_fov_update(ctx):
     return "updated: %s; %s" % (rep["updated"], rep2["updated"])
 
 
+def _cam_write_blocked(cam):
+    """True when a script write to the camera's local translation / rotation changes nothing (locked)."""
+    t0, r0 = list(cam.Translation), list(cam.Rotation)
+    cam.SetVector(FBVector3d(5, -4, 3), FBModelTransformationType.kModelTranslation, False)
+    cam.SetVector(FBVector3d(10, 20, 30), FBModelTransformationType.kModelRotation, False)
+    cam.Translation = FBVector3d(7, 7, 7)
+    FBSystem().Scene.Evaluate()
+    return list(cam.Translation) == t0 and list(cam.Rotation) == r0
+
+
 def r_visible(ctx):
-    """camera_CTRL visible under the hidden top null, Camera_1P not pickable, the camera's view options; idempotent."""
+    """camera_CTRL visible under the hidden top null; Camera_1P hidden, not pickable, translation / rotation locked, still
+    usable as the viewer's camera; the camera's view options; an older rig is updated once; idempotent."""
+    from uebridge import view
     cfg = dict(CFG, show_center=True, safe_area="square")
     rep = camera.ensure_camera_rig(cfg)
     p = camera.find_rig()
     ctrl, cam, top = p["ctrl"], p["camera"], p["top"]
     assert not bool(top.PropertyList.Find("Visibility").Data), "test premise: the top null is visible in the rig copy"
-    assert ctrl.IsVisible and cam.IsVisible, "IsVisible ctrl %s camera %s" % (ctrl.IsVisible, cam.IsVisible)
+    FBSystem().Scene.Evaluate()
+    assert ctrl.IsVisible and not cam.IsVisible, "IsVisible ctrl %s camera %s" % (ctrl.IsVisible, cam.IsVisible)
     assert not cam.Pickable, "Camera_1P pickable"
+    assert not camera.camera_unlocked(cam) and _cam_write_blocked(cam), "Camera_1P not locked"
+    viewer = view.look_through_camera()
+    pane = FBSystem().Renderer.GetCameraInPane(max(0, int(FBSystem().Renderer.GetSelectedPaneIndex())))
+    assert pane is not None and pane.LongName == cam.LongName and not cam.IsVisible, "%s; pane %s" % (viewer, pane)
+    # an older rig: camera shown and unlocked -> reported once, then nothing; the dry run changes nothing
+    cam.PropertyList.Find("Visibility").Data = True
+    cam.PropertyList.Find("Visibility Inheritance").Data = True
+    for nm in camera.CAMERA_LOCKED:
+        cam.PropertyList.Find(nm).SetLocked(False)
+    FBSystem().Scene.Evaluate()
+    assert cam.IsVisible and camera.camera_unlocked(cam), "test premise: an older rig's camera"
+    cen = camera.census()
+    dry = camera.ensure_camera_rig(cfg, dry_run=True)
+    assert "Camera_1P (hidden, locked)" in dry["updated"], dry
+    assert camera.census() == cen and cam.IsVisible and camera.camera_unlocked(cam), "the dry run changed the camera"
+    old = camera.ensure_camera_rig(cfg)
+    assert old["updated"] == ["Camera_1P (hidden, locked)"] and not old["created"], old
+    FBSystem().Scene.Evaluate()
+    assert not cam.IsVisible and not camera.camera_unlocked(cam) and _cam_write_blocked(cam), "older rig not fixed"
+    twice = camera.ensure_camera_rig(cfg)
+    assert not twice["updated"] and not twice["created"], twice
     assert cam.ViewOpticalCenter and cam.ViewDisplaySafeArea and str(cam.SafeAreaMode).endswith("kFBSafeAreaSquare"), \
         "center %s safe area %s %s" % (cam.ViewOpticalCenter, cam.ViewDisplaySafeArea, cam.SafeAreaMode)
     again = camera.ensure_camera_rig(cfg)
@@ -403,7 +437,8 @@ def r_visible(ctx):
     assert not cam.ViewDisplaySafeArea and not cam.ViewOpticalCenter, none
     keep = camera.ensure_camera_rig(CFG)  # keys missing: the camera's values stay
     assert not keep["updated"] and not cam.ViewDisplaySafeArea and not cam.ViewOpticalCenter, keep
-    return "created %d; then %s; %s; %s" % (len(rep["created"]), fix["updated"], rnd["updated"], none["updated"])
+    return "created %d; older rig %s; then %s; %s; %s; %s" % (len(rep["created"]), old["updated"], fix["updated"],
+                                                         rnd["updated"], none["updated"], viewer)
 
 
 def r_dry_run(ctx):
@@ -632,7 +667,7 @@ def f_follow(ctx, take):
     assert wr[0] < 1e-4, "follow_curves differs from to_curves of a head-turned control: %.2e on %s at %s" % wr
     # (a) bake, then the export reads the same curves back; only camera_CTRL in this take changes
     before = sc.snapshot()
-    msg = camera.bake_head_follow(take, FAM, CFG_F, amount=1.0, rotation_amount=1.0, smooth_frames=0)
+    msg = camera.bake_head_follow(take, FAM, CFG_F, amount=1.0, rotation_amount=1.0, smooth_frames=0, blend_back_frames=0)
     after = sc.snapshot()
     got = camera.curves_for_export(take, sc.joints_of(), s, e, FAM, CFG_F)
     wa = _worst(got, full, POS + ROT)
@@ -701,12 +736,22 @@ def f_follow_axes(ctx, take):
     w = _worst(got, ref, same)
     assert w[0] < 1e-9, "kept channels differ: %.2e on %s at %s" % w
     camera.ensure_camera_rig(pcfg)
-    msg = camera.bake_head_follow(take, FAM, pcfg)
+    msg = camera.bake_head_follow(take, FAM, pcfg, blend_back_frames=0)
     exp = camera.curves_for_export(take, sc.joints_of(), s, e, FAM, pcfg)
     we = _worst(exp, got, POS + ROT)
     assert we[0] < 1e-3, "bake -> export differs: %.2e on %s at %s" % we
-    return "%s | all on: z peak %.3f cm, roll peak %.3f deg; export err %.1e" % (
-        msg, max(map(abs, ref[z])), max(map(abs, ref[roll])), we[0])
+    assert "WARNING: the camera ends" in msg and "deg" in msg, "blend back 0 and an end off zero: no warning: %s" % msg
+    # blend back 8 (re-basing off): position AND rotation ease to 0 on the last frame, unchanged before the window
+    msg8 = camera.bake_head_follow(take, FAM, pcfg, blend_back_frames=8)
+    exp8 = camera.curves_for_export(take, sc.joints_of(), s, e, FAM, pcfg)
+    n = e - s + 1
+    assert "blend back 8 frames" in msg8 and "WARNING" not in msg8, msg8
+    assert max(abs(exp8[k][-1]) for k in POS + ROT) < 1e-3, "blend back 8 ends at %s" % {k: exp8[k][-1] for k in POS + ROT}
+    wb = max(abs(exp8[k][i] - got[k][i]) for k in POS + ROT for i in range(n - 9))
+    assert wb < 1e-3, "blend back changed frames before its window by %.2e" % wb
+    assert max(abs(got[k][-1]) for k in (FAM + "_pitch", FAM + "_yaw")) > 0.01, "test premise: the rotation ends off 0"
+    return "%s | all on: z peak %.3f cm, roll peak %.3f deg; export err %.1e | %s" % (
+        msg, max(map(abs, ref[z])), max(map(abs, ref[roll])), we[0], msg8)
 
 
 # MARK: Re-base (pure)
@@ -767,6 +812,18 @@ def m_rebase(ctx):
             assert all(abs(out["spine_04"][i][13] - rest_m[1]) < 1e-9 for i in range(n)), "pin height changed"
         else:
             assert max(abs(row[2]) for row in travel) > 0.1, "z does not travel with all axes"
+    # rotation channels: same weights as the position; exactly 0 at the end, unchanged before the window, 0 = untouched
+    curves = {FAM + "_" + c: [(k + 1) * 3.0 + 0.7 * i for i in range(n)] for k, c in enumerate(cm.CHANNELS)}
+    for bl in (6, 0):
+        b = cm.blend_back_curves(curves, FAM, bl, cm.ROTATION_CHANNELS)
+        for c in cm.CHANNELS:
+            key = FAM + "_" + c
+            if c in cm.ROTATION_CHANNELS and bl > 0:
+                assert b[key][-1] == 0.0, "%s ends at %s" % (key, b[key][-1])
+                assert b[key][:n - bl] == curves[key][:n - bl], "%s changed before the blend window" % key
+                assert all(abs(x) < abs(y) for x, y in zip(b[key][n - bl:-1], curves[key][n - bl:-1])), "%s not eased" % key
+            else:
+                assert b[key] == curves[key], "%s changed (blend %d)" % (key, bl)
     w = cm.blend_back_weights(n, 100.0)
     assert w[0] == 1.0 and w[1] < 1.0 and w[-1] == 0.0 and all(a >= b for a, b in zip(w, w[1:])), "a blend longer than the take: %s" % w[:3]
     return "pin worst %.1e cm over 4 settings; net 3P travel %.1f cm eased out over %g frames" % (

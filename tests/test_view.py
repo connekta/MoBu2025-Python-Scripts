@@ -185,13 +185,30 @@ def _aim_err(box, cam, dist):
     return max(abs(b[12 + k] - want[k]) for k in range(3))
 
 
+def _bbox_cm(box):
+    """Size across (cm) of the box's local bounding box times its scale, per axis."""
+    a, b = FBVector3d(), FBVector3d()
+    box.GetBoundingBox(a, b)
+    return [(b[k] - a[k]) * box.Scaling[k] for k in range(3)]
+
+
+def _aim_count():
+    return len([c for c in FBSystem().Scene.Components if isinstance(c, FBModel) and c.PropertyList.Find(camera.AIM_TAG)])
+
+
+def _mat_count():
+    return len(FBSystem().Scene.Materials)
+
+
 def r_aim_box(ctx):
-    """The aim box: created hidden in front of the rest camera, follows the root, not camera_CTRL; shown only while ON."""
+    """The aim box: a mesh cube created hidden in front of the rest camera, follows the root, not camera_CTRL; shown only
+    while ON; coloured by its own material; left out of an export; an older marker aim box is replaced; removed with the rig."""
     cfg = _rig_cfg(ctx)
     ab = cfg["camera"]["view"]["aim_box"]
     dist = float(ab["distance_cm"])
     no_rig = view.ensure_aim_box(cfg)
     assert no_rig == ["No camera rig: no aim box"] and not view.has_camera_rig(), no_rig
+    mats0 = _mat_count()
     camera.ensure_camera_rig(cfg["camera"])
     assert view.has_camera_rig()
     cen0 = camera.census()
@@ -199,10 +216,17 @@ def r_aim_box(ctx):
     rig = camera.find_rig()
     box, cam, ctrl = rig["aim"], rig["camera"], rig["ctrl"]
     assert box is not None and "created" in first[0] and box.Name == ab["name"], first
+    assert isinstance(box, FBModelCube), "aim box is a %s" % type(box).__name__
     assert box.Parent.LongName == rig["offset_parent"].LongName, "parent %s" % box.Parent.Name
+    FBSystem().Scene.Evaluate()
     assert not box.Show and not box.Pickable and box.IsVisible, "Show %s Pickable %s IsVisible %s" % (
         box.Show, box.Pickable, box.IsVisible)
-    assert abs(box.Size - float(ab["size_cm"]) * view.AIM_SIZE_PER_CM) < 1e-6, box.Size
+    across = _bbox_cm(box)
+    assert max(abs(v - float(ab["size_cm"])) for v in across) < 0.1, "cube %s cm across, want %s" % (across, ab["size_cm"])
+    mats = camera.aim_materials(box)
+    assert len(mats) == 1 and _mat_count() == mats0 + 1, "materials %s" % [m.Name for m in mats]
+    color = [float(c) for c in ab.get("color")][:3]
+    assert max(abs(a - b) for a, b in zip(list(mats[0].Diffuse), color)) < 1e-6, list(mats[0].Diffuse)
     assert all(box.PropertyList.Find(n).IsLocked() for n in ("Lcl Translation", "Lcl Rotation", "Lcl Scaling")), "not locked"
     e0 = _aim_err(box, cam, dist)
     assert e0 < 0.01, "box %.4f cm off the camera's aim at rest" % e0
@@ -238,9 +262,50 @@ def r_aim_box(ctx):
     # no aim_box block: skipped
     cfg2 = dict(cfg, camera=dict(cfg["camera"], view={k: v for k, v in cfg["camera"]["view"].items() if k != "aim_box"}))
     assert view.ensure_aim_box(cfg2) == ["camera.view has no aim_box; no aim box"]
+    # the exporter leaves the cube and its material out (it saves the joints only)
+    from uebridge.export import ExportJob, export_take
+    from fbx_read import read_fbx
+    from uebridge import scene as sc
+    take = FBSystem().CurrentTake.Name
+    res = export_take(ExportJob(take_name=take, path=os.path.join(ctx.out_dir, "aim_export.fbx"), joints=sc.joints_of()))
+    assert res.ok, res.error
+    in_file = {n for v in read_fbx(res.path, matrices=False)["types"].values() for n in v["names"]}
+    leaked = [n for n in in_file if ab["name"] in n or "Camera_1P" in n or "camera_CTRL" in n]
+    assert not leaked, "exported: %s" % leaked
     removed = camera.remove_camera_rig()
-    assert box_name_in(removed, ab["name"]), removed
-    return "%s; rest err %.4f cm, after root move %.4f cm (moved %.1f cm)" % (first[0], e0, e2, moved)
+    assert box_name_in(removed, ab["name"]) and _aim_count() == 0 and _mat_count() == mats0, (removed, _mat_count())
+    # an older rig's marker aim box (shown) is replaced by the cube, shown; one tagged aim object afterwards
+    camera.ensure_camera_rig(cfg["camera"])
+    op = camera.find_rig()["offset_parent"]
+    old = FBModelMarker(ab["name"])
+    old.Parent = op
+    old.Look = FBMarkerLook.kFBMarkerLookCube
+    old.Show = True
+    old.PropertyCreate(camera.AIM_TAG, FBPropertyType.kFBPT_charptr, "String", False, True, None).Data = "aim box"
+    assert isinstance(camera.find_rig()["aim"], FBModelMarker), "test premise: an old marker aim box"
+    mig = view.ensure_aim_box(cfg)
+    new = camera.find_rig()["aim"]
+    assert "replaced" in mig[0] and isinstance(new, FBModelCube) and _aim_count() == 1 and new.Show, (mig, new)
+    assert new.Name == ab["name"] and new.Parent.LongName == op.LongName, new.LongName
+    assert max(abs(v - float(ab["size_cm"])) for v in _bbox_cm(new)) < 0.1, _bbox_cm(new)
+    assert view.ensure_aim_box(cfg) == ["Aim box %s unchanged" % ab["name"]], "after migration"
+    # save + reopen: the cube comes back as a plain FBModel and is kept, not replaced (handles change: re-find)
+    mats_saved = _mat_count()
+    path = os.path.join(ctx.out_dir, "%s_aim.fbx" % ctx.test_id)
+    assert FBApplication().FileSave(path), "save failed"
+    assert FBApplication().FileOpen(path, False), "reopen failed"
+    mats_open = _mat_count()
+    reload = view.ensure_aim_box(cfg)
+    box = camera.find_rig()["aim"]
+    assert reload == ["Aim box %s unchanged" % ab["name"]], "after reopen (%s): %s" % (type(box).__name__, reload)
+    assert _aim_count() == 1 and box is not None and not isinstance(box, FBModelMarker), type(box).__name__
+    assert max(abs(v - float(ab["size_cm"])) for v in _bbox_cm(box)) < 0.1, "after reopen: %s" % _bbox_cm(box)
+    assert _mat_count() == mats_open and len(camera.aim_materials(box)) == 1, (mats_saved, mats_open, _mat_count())
+    reopened = type(box).__name__
+    removed2 = camera.remove_camera_rig()
+    assert _aim_count() == 0 and _mat_count() == mats_open - 1, (removed2, mats_open, _mat_count())
+    return "%s; %s cm across; rest err %.4f cm, after root move %.4f cm (moved %.1f cm); %s; reopened as %s: %s; " \
+           "removed %s" % (first[0], [round(v, 3) for v in across], e0, e2, moved, mig[0], reopened, reload[0], removed2)
 
 
 def box_name_in(names, short):

@@ -544,22 +544,17 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.follow_pos = QtWidgets.QSpinBox()
         self.follow_rot = QtWidgets.QSpinBox()
         self.follow_smooth = QtWidgets.QSpinBox()
+        self.follow_blend = QtWidgets.QSpinBox()
         for i, (label, spin, hi, tip) in enumerate((
                 ("position %", self.follow_pos, 200, "How much of the eyes' movement the camera gets"),
                 ("rotation %", self.follow_rot, 200, "How much of the head's turn the camera gets"),
-                ("smooth (frames)", self.follow_smooth, 31, "Centred average over this many frames"))):
+                ("smooth (frames)", self.follow_smooth, 31, "Centred average over this many frames"),
+                ("Blend back (frames)", self.follow_blend, 300, "Frames at the end of the take over which the camera's "
+                 "position and rotation ease back to its zero pose (twin and bake; 0 = no blend back)"))):
             spin.setRange(0, hi)
             spin.setToolTip(tip)
             grid.addWidget(QtWidgets.QLabel(label), i, 0)
             grid.addWidget(spin, i, 1)
-        self.follow_blend = QtWidgets.QDoubleSpinBox()
-        self.follow_blend.setRange(0.0, 5.0)
-        self.follow_blend.setSingleStep(0.05)
-        self.follow_blend.setDecimals(2)
-        self.follow_blend.setToolTip("Re-based twin: seconds over which the camera's travel eases back to its zero pose "
-                                     "at the end of the take (0 = no blend back)")
-        grid.addWidget(QtWidgets.QLabel("Blend back (s)"), 3, 0)
-        grid.addWidget(self.follow_blend, 3, 1)
         grid.setColumnStretch(2, 1)
         fl.addLayout(grid)
         self.follow_btn = QtWidgets.QPushButton("Bake onto 1P takes")
@@ -761,13 +756,13 @@ class BridgeWindow(QtWidgets.QMainWindow):
         if fol:
             # Defaults from the config only when they change, so a refresh keeps the user's numbers.
             key = (fol.get("amount", 1.0), fol.get("rotation_amount", 1.0), fol.get("smooth_frames", 0),
-                   fol.get("blend_back_s", 0.25))
+                   fol.get("blend_back_frames", 8))
             if key != self._follow_defaults:
                 self._follow_defaults = key
                 self.follow_pos.setValue(int(round(float(key[0]) * 100)))
                 self.follow_rot.setValue(int(round(float(key[1]) * 100)))
                 self.follow_smooth.setValue(int(key[2]))
-                self.follow_blend.setValue(float(key[3]))
+                self.follow_blend.setValue(int(key[3]))
         self.update_targets()
         self._update_view()
         self._update_face()
@@ -1184,7 +1179,8 @@ class BridgeWindow(QtWidgets.QMainWindow):
         if not self.follow_btn.isEnabled() or not self.follow_row.isEnabled():
             return []
         lines = self.model.bake_head_follow(self.targets("bake")[1], self.follow_pos.value() / 100.0,
-                                            self.follow_rot.value() / 100.0, self.follow_smooth.value())
+                                            self.follow_rot.value() / 100.0, self.follow_smooth.value(),
+                                            self.follow_blend.value())
         self.fp_result.setText("\n".join(lines))
         self.refresh()
         return lines

@@ -654,7 +654,7 @@ class BridgeModel:
         return "Camera control done. " + "; ".join(parts)
 
     def make_twins(self, takes: List[str], amount: Optional[float] = None, rotation_amount: Optional[float] = None,
-                   smooth_frames: Optional[int] = None, blend_back_s: Optional[float] = None) -> List[str]:
+                   smooth_frames: Optional[int] = None, blend_back_frames: Optional[int] = None) -> List[str]:
         """One 1P twin per take. With camera.follow.rebase the twin is re-based to the camera (importer.make_rebased_twin,
         the numbers are the tab's; None = the config's), else a plain copy plus the head-follow bake (on_twin)."""
         mod, why = optional_module("importer", IMPORTER_ATTRS)
@@ -670,7 +670,7 @@ class BridgeModel:
             try:
                 if rebase:
                     twin, msg = mod.make_rebased_twin(t, self.cfg, amount=amount, rotation_amount=rotation_amount,
-                                                      smooth_frames=smooth_frames, blend_back_s=blend_back_s)
+                                                      smooth_frames=smooth_frames, blend_back_frames=blend_back_frames)
                 else:
                     twin, msg = mod.make_twin(t, self.cfg)
                 line = "%s -> %s%s" % (t, twin, (": " + msg) if msg else "")
@@ -732,8 +732,10 @@ class BridgeModel:
         except Exception as e:
             return "camera follow failed: %s" % e
 
-    def bake_head_follow(self, takes: List[str], amount: float, rotation_amount: float, smooth_frames: int) -> List[str]:
-        """Bake "camera follows the head" onto each selected first-person take with these numbers (fractions, frames)."""
+    def bake_head_follow(self, takes: List[str], amount: float, rotation_amount: float, smooth_frames: int,
+                         blend_back_frames: Optional[int] = None) -> List[str]:
+        """Bake "camera follows the head" onto each selected first-person take with these numbers (fractions, frames;
+        blend_back_frames None = the config's)."""
         if not self.cfg:
             return ["No project: %s" % self.error]
         if not takes:
@@ -744,8 +746,10 @@ class BridgeModel:
             if row is None or row.kind != "1P":
                 lines.append("%s: not a first-person take" % t)
                 continue
-            lines.append("%s: %s" % (t, self._follow_one(t, amount=amount, rotation_amount=rotation_amount,
-                                                         smooth_frames=smooth_frames)))
+            numbers = dict(amount=amount, rotation_amount=rotation_amount, smooth_frames=smooth_frames)
+            if blend_back_frames is not None:
+                numbers["blend_back_frames"] = int(blend_back_frames)
+            lines.append("%s: %s" % (t, self._follow_one(t, **numbers)))
         self.reload()
         return lines
 

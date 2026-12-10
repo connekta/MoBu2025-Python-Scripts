@@ -3,8 +3,9 @@ the game's camera curves (and back). Maths in camera_math; the curve contract is
 
 Rig: Controlify_CTRLs_parent > <top joint>_CTRL_parent (follows the top joint, locked Parent-Child constraint)
      > camera_OFFSET_PARENT (at the rest eye, world-aligned in the stance) > camera_OFFSET > camera_NULL > camera_CTRL
-     > Camera_1P; character extension "Camera" holds camera_CTRL. view.ensure_aim_box may add a marker (AIM_TAG) below
-     camera_OFFSET_PARENT; find_rig reports it as "aim", remove_camera_rig deletes it.
+     > Camera_1P (hidden in the viewer, not pickable, translation / rotation locked: all animation goes on camera_CTRL);
+     character extension "Camera" holds camera_CTRL. view.ensure_aim_box may add a mesh cube (AIM_TAG, with a tagged
+     material) below camera_OFFSET_PARENT; find_rig reports it as "aim", remove_camera_rig deletes it and its material.
 """
 import hashlib
 from typing import Dict, List, Optional
@@ -29,7 +30,7 @@ ZERO_EPS = 1e-6
 # CRITICAL: a MotionBuilder camera looks along its local +X. Local rotation (0, -90, 0) under the control makes it look along
 # the control's +Z (character forward) with +Y up (run-verified, probe p13).
 CAMERA_LOCAL_ROT = (0.0, -90.0, 0.0)
-AIM_TAG = "uebridge_aim_box"  # string property marking view.ensure_aim_box's marker (a child of camera_OFFSET_PARENT)
+AIM_TAG = "uebridge_aim_box"  # string property marking view.ensure_aim_box's cube (a child of camera_OFFSET_PARENT) + material
 
 
 # MARK: Lookup
@@ -91,6 +92,13 @@ def find_aim_box(offset_parent):
         if c.PropertyList.Find(AIM_TAG) is not None:
             return c
     return None
+
+
+def aim_materials(box) -> list:
+    """The materials on the aim box that carry AIM_TAG (view.ensure_aim_box gives it one for its colour)."""
+    if box is None:
+        return []
+    return [m for m in box.Materials if m.PropertyList.Find(AIM_TAG) is not None]
 
 
 def _parts(root, character=None) -> dict:
@@ -194,21 +202,26 @@ def _camera_settings(cam_cfg: dict) -> list:
 # CRITICAL: the rig hangs under Controlify_CTRLs_parent, whose "Visibility" is False (the animator's control setup); a model
 # that inherits visibility is then invisible. The setup's own controls turn inheritance off; camera_CTRL must too (run).
 VISIBLE_PROPS = (("Visibility Inheritance", False), ("Visibility", True))
+# Camera_1P is hidden in the viewer (it blocked clicks on camera_CTRL); looking through it still works (SetCameraInPane).
+# Run-verified: "Visibility" False makes IsVisible False under the visible control; Show alone does not. Inheritance off, so
+# the control's visibility can never show it again.
+HIDDEN_PROPS = (("Visibility Inheritance", False), ("Visibility", False))
+CAMERA_LOCKED = ("Lcl Translation", "Lcl Rotation")  # SetLocked blocks script writes too (run): unlock to place it
 
 
-def needs_visible(m) -> bool:
+def needs_visible(m, props=VISIBLE_PROPS) -> bool:
     """True when ensure_visible would change something (read only)."""
-    for name, val in VISIBLE_PROPS:
+    for name, val in props:
         p = m.PropertyList.Find(name)
         if p is not None and bool(p.Data) != val:
             return True
     return False
 
 
-def ensure_visible(m) -> bool:
-    """Sets VISIBLE_PROPS on m; True when something changed."""
+def ensure_visible(m, props=VISIBLE_PROPS) -> bool:
+    """Sets props (VISIBLE_PROPS or HIDDEN_PROPS) on m; True when something changed."""
     changed = False
-    for name, val in VISIBLE_PROPS:
+    for name, val in props:
         p = m.PropertyList.Find(name)
         if p is not None and bool(p.Data) != val:
             p.Data = val
@@ -245,15 +258,30 @@ def _zero_local(m) -> None:
 _PIVOT_PROPS = ("RotationPivot", "RotationOffset", "ScalingPivot", "ScalingOffset")
 
 
+def camera_unlocked(cam) -> bool:
+    """True when the camera's translation or rotation is not locked (read only)."""
+    return any(not p.IsLocked() for p in (cam.PropertyList.Find(n) for n in CAMERA_LOCKED) if p is not None)
+
+
+def _lock_camera(cam, locked: bool) -> None:
+    for name in CAMERA_LOCKED:
+        p = cam.PropertyList.Find(name)
+        if p is not None and p.IsLocked() != locked:
+            p.SetLocked(locked)
+
+
 def _place_camera(cam) -> None:
+    """Puts the camera on its control (local 0, CAMERA_LOCAL_ROT) and leaves translation / rotation locked."""
     # CRITICAL: a camera parented under a control that was not evaluated yet gets rotation / scaling pivots and sits
     # elsewhere with Lcl Translation 0 (run: 92 cm behind and below camera_CTRL in the rig file). Zero them first.
     for name in _PIVOT_PROPS:
         p = cam.PropertyList.Find(name)
         if p is not None:
             p.Data = FBVector3d(0, 0, 0)
+    _lock_camera(cam, False)  # a locked channel ignores SetVector without an error (run)
     cam.SetVector(FBVector3d(0, 0, 0), FBModelTransformationType.kModelTranslation, False)
     cam.SetVector(FBVector3d(*CAMERA_LOCAL_ROT), FBModelTransformationType.kModelRotation, False)
+    _lock_camera(cam, True)
 
 
 def _camera_misplaced(cam, ctrl, tol_cm: float = 1e-3) -> bool:
@@ -395,16 +423,23 @@ def ensure_camera_rig(cam_cfg: dict, character=None, dry_run: bool = False) -> D
             _place_camera(cam)
             for attr, val in _camera_settings(cam_cfg):
                 setattr(cam, attr, val)
+            ensure_visible(cam, HIDDEN_PROPS)
         note("created", n["camera"])
     else:
         changed = [attr for attr, val in _camera_settings(cam_cfg) if not _same(getattr(cam, attr), val)]
+        if needs_visible(cam, HIDDEN_PROPS):
+            changed.append("hidden")
+        if camera_unlocked(cam):
+            changed.append("locked")
         if real:
             for attr, val in _camera_settings(cam_cfg):
                 if attr in changed:
                     setattr(cam, attr, val)
+            ensure_visible(cam, HIDDEN_PROPS)
             if _camera_misplaced(cam, ctrl):
                 _place_camera(cam)
                 changed.append("placement")
+            _lock_camera(cam, True)
         elif ctrl is not None and _camera_misplaced_now(cam, ctrl):
             changed.append("placement")
         note("updated" if changed else "unchanged", n["camera"] + (" (%s)" % ", ".join(changed) if changed else ""))
@@ -454,6 +489,9 @@ def remove_camera_rig(character=None) -> List[str]:
                 s.FBDelete()
         ext.FBDelete()
         removed.append("extension:" + EXTENSION)
+    for mat in aim_materials(p["aim"]):
+        removed.append("material:" + mat.Name)
+        mat.FBDelete()  # a material outlives the model it was on (run)
     for key in ("aim", "camera", "ctrl", "null", "offset", "offset_parent"):
         m = p[key]
         if m is not None:
@@ -663,9 +701,32 @@ def head_follow_curves(take_name: str, family: str, cam_cfg: dict, start=None, s
         raise BridgeError("camera.follow: %s" % e)
 
 
+def blend_back_frames_of(fol: dict, blend_back_frames=None) -> int:
+    """The blend back in frames: the argument, else camera.follow.blend_back_frames, else the default; never below 0."""
+    v = fol.get("blend_back_frames", cm.DEFAULT_BLEND_BACK_FRAMES) if blend_back_frames is None else blend_back_frames
+    return max(0, int(round(float(v))))
+
+
+END_OFF_CM, END_OFF_DEG = 0.01, 0.01  # a camera that ends further off its zero pose without blend back gets a WARNING
+
+
+def end_off_warning(curves: dict, family: str, channels=cm.CHANNELS) -> str:
+    """"; WARNING: ..." when the last frame of these channels is off zero (position > END_OFF_CM, rotation > END_OFF_DEG)."""
+    last = {c: abs(curves["%s_%s" % (family, c)][-1]) for c in channels if curves.get("%s_%s" % (family, c))}
+    pos = [v for c, v in last.items() if c not in cm.ROTATION_CHANNELS]
+    rot = [v for c, v in last.items() if c in cm.ROTATION_CHANNELS]
+    off = []
+    if pos and max(pos) > END_OFF_CM:
+        off.append("%.2f cm" % max(pos))
+    if rot and max(rot) > END_OFF_DEG:
+        off.append("%.2f deg" % max(rot))
+    return ("; WARNING: the camera ends %s off its zero pose (no blend back)" % " / ".join(off)) if off else ""
+
+
 def bake_head_follow(take_name: str, family: str, cam_cfg: dict, character=None, start=None, stop=None, amount=None,
-                     rotation_amount=None, smooth_frames=None) -> str:
-    """head_follow_curves keyed onto camera_CTRL in that take (apply_curves: translation / rotation only, no gates).
+                     rotation_amount=None, smooth_frames=None, blend_back_frames=None) -> str:
+    """head_follow_curves keyed onto camera_CTRL in that take (apply_curves: translation / rotation only, no gates), eased
+    back to the zero pose over the last blend_back_frames frames (camera_math.blend_back_curves; None = the config's).
     Returns a one-line message. With re-basing on (rebase_config) only the ROTATION is re-baked: the position was set when
     the twin was made and the body is pinned to it."""
     fol = _follow_cfg(cam_cfg)
@@ -673,11 +734,14 @@ def bake_head_follow(take_name: str, family: str, cam_cfg: dict, character=None,
     amount = float(fol.get("amount", 1.0) if amount is None else amount)
     rotation_amount = float(fol.get("rotation_amount", 1.0) if rotation_amount is None else rotation_amount)
     smooth_frames = int(fol.get("smooth_frames", 0) if smooth_frames is None else smooth_frames)
+    blend = blend_back_frames_of(fol, blend_back_frames)
     take = sc.find_take(take_name)
     if take is None:
         raise BridgeError("No take named '%s'" % take_name)
     s = sc.take_span(take)[0] if start is None else int(start)
     curves = head_follow_curves(take_name, family, cam_cfg, s, stop, amount, rotation_amount, smooth_frames, character)
+    channels = cm.ROTATION_CHANNELS if rotation_only else cm.CHANNELS
+    curves = cm.blend_back_curves(curves, family, blend, channels)
     n = apply_curves(take_name, curves, family, cam_cfg, s, character, rotation_only=rotation_only)
     sm = ("smoothed over %d frames" % smooth_frames) if smooth_frames > 1 else "not smoothed"
     axes = fol.get("position_axes")
@@ -687,11 +751,13 @@ def bake_head_follow(take_name: str, family: str, cam_cfg: dict, character=None,
     if rotation_only:
         off = [a for a in off if a == "roll"]
     zeroed = (", %s kept at 0" % " / ".join(off)) if off else ""
+    warn = end_off_warning(curves, family, channels) if blend == 0 else ""
     if rotation_only:
-        return ("camera follows the head: rotation %g %%, %s%s, %d frames; position left as baked with the twin "
-                "(re-basing is on: the body is pinned to the camera)" % (round(rotation_amount * 100.0, 1), sm, zeroed, n))
-    return "camera follows the head: position %g %%, rotation %g %%, %s%s, %d frames" % (
-        round(amount * 100.0, 1), round(rotation_amount * 100.0, 1), sm, zeroed, n)
+        return ("camera follows the head: rotation %g %%, %s%s, blend back %d frames, %d frames; position left as baked "
+                "with the twin (re-basing is on: the body is pinned to the camera)%s" % (
+                    round(rotation_amount * 100.0, 1), sm, zeroed, blend, n, warn))
+    return "camera follows the head: position %g %%, rotation %g %%, %s%s, blend back %d frames, %d frames%s" % (
+        round(amount * 100.0, 1), round(rotation_amount * 100.0, 1), sm, zeroed, blend, n, warn)
 
 
 # MARK: Census (for the rig tool and tests)
@@ -753,7 +819,7 @@ def unexpected_changes(before: dict, after: dict, rig_names: List[str]) -> List[
         if name != EXTENSION:
             out.append("unexpected new extension %s" % name)
     for name, cls in before["models"].items():
-        if after["models"].get(name) != cls:
+        if after["models"].get(name) != cls and not (name in allowed and name in after["models"]):
             out.append("model %s: %s -> %s" % (name, cls, after["models"].get(name)))
     for name in set(after["models"]) - set(before["models"]):
         if name not in allowed:

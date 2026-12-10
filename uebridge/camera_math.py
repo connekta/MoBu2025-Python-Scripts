@@ -366,6 +366,24 @@ def blend_back_weights(n: int, blend_frames: float) -> List[float]:
     return out
 
 
+DEFAULT_BLEND_BACK_FRAMES = 8  # camera.follow.blend_back_frames when missing
+ROTATION_CHANNELS = CHANNELS[3:]
+
+
+def blend_back_curves(curves: Dict[str, Sequence[float]], family: str, blend_frames: float,
+                      channels: Sequence[str] = CHANNELS) -> Dict[str, List[float]]:
+    """A copy of `curves` whose "<family>_<channel>" curves (channels: names from CHANNELS) are multiplied by
+    blend_back_weights: unchanged before the last `blend_frames` frames, exactly 0 on the last frame. Rotation channels are
+    rotator angles, so the camera turns back to its zero pose over the same frames as the position. 0 = unchanged."""
+    out = {k: [float(v) for v in vals] for k, vals in curves.items()}
+    for ch in channels:
+        key = "%s_%s" % (family, ch)
+        if key in out and out[key]:
+            w = blend_back_weights(len(out[key]), blend_frames)
+            out[key] = [v * wi for v, wi in zip(out[key], w)]
+    return out
+
+
 def rebase_globals(joint_globals: Dict[str, Sequence[Sequence[float]]], root: str, pin: str,
                    root_zero_fb: Sequence[float], root_rest_rot, pin_rest_game: Sequence[float], amount: float = 0.0,
                    smooth_frames: int = 0, position_axes: Optional[Sequence[str]] = None,

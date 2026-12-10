@@ -275,7 +275,7 @@ if _hidden_now not in face.KEEP_HIDDEN:
 # MARK: Aim box
 
 DEFAULT_AIM_NAME = "camera_AIM"
-AIM_SIZE_PER_CM = 50.0  # marker Size 100 = 2 cm across for the cube look too (bounding box +-1 cm, run-measured)
+CUBE_CM = 2.0  # an FBModelCube at scale 1 is 2 cm across (local bounding box +-1 cm, run-measured)
 _AIM_LOCKED = ("Lcl Translation", "Lcl Rotation", "Lcl Scaling")
 
 
@@ -301,10 +301,27 @@ def _aim_box(character):
     return rig.get("aim") if rig is not None else None
 
 
+def _aim_material(box, short: str, color: list) -> Tuple[object, bool]:
+    """(the box's tagged material, created?). The colour lives on a material: a mesh cube has no Color of its own."""
+    mats = camera.aim_materials(box)
+    if mats:
+        return mats[0], False
+    mat = FBMaterial(short + "_MAT")
+    tag = mat.PropertyCreate(camera.AIM_TAG, FBPropertyType.kFBPT_charptr, "String", False, True, None)
+    if tag is None:
+        raise BridgeError("Could not create property '%s' on %s" % (camera.AIM_TAG, mat.Name))
+    tag.Data = "aim box material"
+    mat.Diffuse = FBColor(*color)
+    box.Materials.append(mat)
+    return mat, True
+
+
 def ensure_aim_box(cfg: dict, character=None) -> List[str]:
-    """Get-or-create of the aim box: a cube marker below the rig's rest node (camera_OFFSET_PARENT), `distance_cm` in front of
-    the camera's REST position, so it follows the character but not camera_CTRL's own animation. Created hidden; not
-    pickable; translation / rotation / scaling locked. One report line; skipped without a camera rig or an aim_box block."""
+    """Get-or-create of the aim box: a mesh cube (FBModelCube, `size_cm` across, coloured by a tagged material) below the
+    rig's rest node (camera_OFFSET_PARENT), `distance_cm` in front of the camera's REST position, so it follows the character
+    but not camera_CTRL's own animation (after a reload the cube is a plain FBModel and is kept). Created hidden; not pickable; translation / rotation / scaling locked. An older aim
+    box that is a marker is replaced by the cube (its shown / hidden state carries over). One report line; skipped without
+    a camera rig or an aim_box block."""
     ab = _aim_cfg(cfg)
     if ab is None:
         return ["camera.view has no aim_box; no aim box"]
@@ -314,20 +331,28 @@ def ensure_aim_box(cfg: dict, character=None) -> List[str]:
     op = rig["offset_parent"]
     short = str(ab.get("name") or DEFAULT_AIM_NAME)
     dist = float(ab.get("distance_cm", 500.0))
-    size = float(ab.get("size_cm", 10.0)) * AIM_SIZE_PER_CM
+    scale = float(ab.get("size_cm", 10.0)) / CUBE_CM
     color = [float(c) for c in (ab.get("color") or [1.0, 0.3, 0.1])][:3]
     # CRITICAL: camera_OFFSET_PARENT is world-aligned in the stance and camera_OFFSET / _NULL / _CTRL rest at local 0, so at
     # rest the camera looks along the rest node's local +Z (run: local (0, 0, d) = camera position + forward x d).
-    want_t, want_r, want_s = [0.0, 0.0, dist], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]
+    want_t, want_r, want_s = [0.0, 0.0, dist], [0.0, 0.0, 0.0], [scale, scale, scale]
     box = rig.get("aim")
     changed: List[str] = []
+    replaced = None
+    # CRITICAL: a saved + reopened cube comes back as a plain FBModel (run-measured), so test for the marker, not the cube.
+    if isinstance(box, FBModelMarker):
+        replaced = bool(box.Show)  # older rigs made a marker (hidden with the controllers); keep its Show
+        for mat in camera.aim_materials(box):
+            mat.FBDelete()
+        box.FBDelete()
+        box = None
     created = box is None
     if created:
-        box = FBModelMarker(short)
+        box = FBModelCube(short)
         if rig["ns"]:
             box.LongName = rig["ns"] + short  # unverified: namespaces are not exercised by the tests
         box.Parent = op
-        box.Show = False
+        box.Show = bool(replaced)
         tag = box.PropertyCreate(camera.AIM_TAG, FBPropertyType.kFBPT_charptr, "String", False, True, None)
         if tag is None:
             raise BridgeError("Could not create property '%s' on %s" % (camera.AIM_TAG, short))
@@ -335,14 +360,11 @@ def ensure_aim_box(cfg: dict, character=None) -> List[str]:
     elif box.Name != short:
         box.Name = short
         changed.append("name")
-    if box.Look != FBMarkerLook.kFBMarkerLookCube:
-        box.Look = FBMarkerLook.kFBMarkerLookCube
-        changed.append("look")
-    if abs(float(box.Size) - size) > 1e-6:
-        box.Size = size
-        changed.append("size")
-    if max(abs(a - b) for a, b in zip(list(box.Color), color)) > 1e-6:
-        box.Color = FBColor(*color)
+    mat, new_mat = _aim_material(box, short, color)
+    if new_mat and not created:
+        changed.append("material")
+    elif max(abs(a - b) for a, b in zip(list(mat.Diffuse), color)) > 1e-6:
+        mat.Diffuse = FBColor(*color)
         changed.append("color")
     if box.Pickable:
         box.Pickable = False
@@ -357,13 +379,17 @@ def ensure_aim_box(cfg: dict, character=None) -> List[str]:
         box.SetVector(FBVector3d(*want_t), FBModelTransformationType.kModelTranslation, False)
         box.SetVector(FBVector3d(*want_r), FBModelTransformationType.kModelRotation, False)
         box.SetVector(FBVector3d(*want_s), FBModelTransformationType.kModelScaling, False)
-        changed.append("placement")
+        if not created:
+            changed.append("placement")
     for p in locks:
         if not p.IsLocked():
             p.SetLocked(True)
             if not created and "locks" not in changed:
                 changed.append("locks")
     FBSystem().Scene.Evaluate()
+    if replaced is not None:
+        return ["Aim box %s replaced: the marker is now a mesh cube (%s, %g cm in front of the camera's rest position)"
+                % (box.Name, "shown" if replaced else "hidden", dist)]
     if created:
         return ["Aim box %s created (hidden): %g cm in front of the camera's rest position" % (box.Name, dist)]
     if changed:

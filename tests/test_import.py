@@ -498,9 +498,10 @@ def t_rebase(ctx, take, amount):
     wr = max(abs(m[12 + k] - zero[12 + k]) for m in gt[root.LongName] for k in range(3))
     wrr = max(abs(m[k] - zero[k]) for m in gt[root.LongName] for k in range(11))
     assert wr <= 0.01 and wrr <= 1.75e-4, "root not on its zero pose: %.4f cm, rot element %.2e" % (wr, wrr)
-    for c in ("act_x", "act_y"):
+    for c in ("act_x", "act_y", "act_pitch", "act_yaw"):  # blend back: position AND rotation end on the zero pose
         assert abs(exp[c][0]) < 1e-3 and abs(exp[c][-1]) < 1e-3, "%s ends %s %s" % (c, exp[c][0], exp[c][-1])
     assert max(map(abs, exp["act_z"])) < 1e-3 and max(map(abs, exp["act_roll"])) < 1e-3, "act_z / act_roll not 0"
+    assert "blend back %d frames" % cam_cfg["follow"]["blend_back_frames"] in msg, msg
     travel = max(abs(v) for c in ("act_x", "act_y") for v in exp[c])
     if amount == 0.0:
         assert travel < 1e-3, "camera travels %.4f cm at amount 0" % travel
@@ -526,6 +527,15 @@ def t_rebase(ctx, take, amount):
     # (c) carried over: the gate keyed on the 3P take
     wg = max(abs(x - y) for x, y in zip(exp["cam_dip_off"], gate3))
     assert wg < 1e-6 and max(gate3) > 0.9, "gate not carried over: %.2e (3P max %.3f)" % (wg, max(gate3))
+    # (d) "Bake onto 1P takes" on the twin, blend back 8: rotation re-baked and ends at 0, position keys untouched
+    def _t_hashes():
+        return {k: v for k, v in sc.snapshot()["curves"].items() if k.startswith("%s|0|camera_CTRL|Lcl Translation|" % name)}
+    th = _t_hashes()
+    bmsg = camera.bake_head_follow(name, "act", cam_cfg, blend_back_frames=8)
+    exb = camera.curves_for_export(name, joints, s, e, "act", cam_cfg)
+    assert "blend back 8 frames" in bmsg and "WARNING" not in bmsg, bmsg
+    assert all(abs(exb[c][-1]) < 1e-3 and abs(exb[c][0]) < 1e-3 for c in ("act_pitch", "act_yaw")), bmsg
+    assert th and _t_hashes() == th, "the rotation bake changed camera_CTRL's translation keys"
     return "%.1f s; travel %.2f cm; root %.1e cm, pin %.4f cm, pin rot %.1e, hand offset %.4f cm; empty curves gained by "         "existing takes: %s | %s" % (secs, travel, wr, wp, wrot, woff,
                                      sorted(set(k.split("|")[2] + "." + k.split("|")[3] for k in new_curves))[:8], msg)
 

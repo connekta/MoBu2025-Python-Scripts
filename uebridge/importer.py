@@ -1050,7 +1050,6 @@ def make_twin(take_name: str, cfg: dict) -> tuple:
     return twin, "; ".join(msgs)
 
 
-DEFAULT_BLEND_BACK_S = 0.25  # camera.follow.blend_back_s when missing
 REBASE_WARN_CM = 0.1  # a re-based twin whose joints miss the wanted motion by more is flagged (= the UI's import threshold)
 
 
@@ -1076,12 +1075,12 @@ def _scene_locals(joints, frames: list) -> dict:
 
 
 def make_rebased_twin(take_name: str, cfg: dict, amount: Optional[float] = None, rotation_amount: Optional[float] = None,
-                      smooth_frames: Optional[int] = None, blend_back_s: Optional[float] = None, family: str = "cam",
+                      smooth_frames: Optional[int] = None, blend_back_frames: Optional[int] = None, family: str = "cam",
                       _hooks: Optional[dict] = None) -> tuple:
     """(twin_name, message). A first-person twin RE-BASED to the camera (README §6): the root holds its zero pose on every
     frame, every other joint moves rigidly so that camera.follow.pin_joint sits at pin_rest_cm + the camera's travel
-    (camera_math.rebase_globals: travel from the first frame, eased back to 0 over blend_back_s), and the camera gets that
-    travel plus the head's turn. The result is keyed onto the
+    (camera_math.rebase_globals: travel from the first frame, eased back to 0 over the last blend_back_frames frames), and
+    the camera gets that travel plus the head's turn (eased back to 0 over the same frames). The result is keyed onto the
     controls with the import's machinery on a copy of the 3P take merged to ONE layer (everything that is not the body
     carries over); no constraint, model or layer is left behind and the 3P take is untouched. Without a camera control
     the camera stays at rest and the travel is 0. None numbers fall back to camera.follow. Raises BridgeError when
@@ -1110,7 +1109,7 @@ def make_rebased_twin(take_name: str, cfg: dict, amount: Optional[float] = None,
     amount = float(fol.get("amount", 0.0) if amount is None else amount)
     rotation_amount = float(fol.get("rotation_amount", 1.0) if rotation_amount is None else rotation_amount)
     smooth_frames = int(fol.get("smooth_frames", 0) if smooth_frames is None else smooth_frames)
-    blend_back_s = max(0.0, float(fol.get("blend_back_s", DEFAULT_BLEND_BACK_S) if blend_back_s is None else blend_back_s))
+    blend_back_frames = camera.blend_back_frames_of(fol, blend_back_frames)
     if rig is None:
         amount = 0.0
     axes = fol.get("position_axes")
@@ -1134,7 +1133,7 @@ def make_rebased_twin(take_name: str, cfg: dict, amount: Optional[float] = None,
         wanted, travel = cm.rebase_globals({j.Name: g3p[j.Name] for j in common}, root.Name, pin,
                                            camera.root_zero_global(root), camera.root_rest_rotation(root),
                                            rb["pin_rest_game"], amount, smooth_frames, axes,
-                                           blend_back_s * float(scene_fps() or 30.0))
+                                           float(blend_back_frames))
     except ValueError as e:
         raise BridgeError("camera.follow: %s" % e)
     degenerate = [j for j in common if any(_degenerate(m) for m in wanted[j.Name])]
@@ -1151,6 +1150,7 @@ def make_rebased_twin(take_name: str, cfg: dict, amount: Optional[float] = None,
                                       family, 0.0, rotation_amount, smooth_frames, axes, bool(fol.get("roll", True)))
         except ValueError as e:
             raise BridgeError("camera.follow: %s" % e)
+        curves = cm.blend_back_curves(curves, family, blend_back_frames, cm.ROTATION_CHANNELS)
         for k, ch in enumerate(("x", "y", "z")):
             curves["%s_%s" % (family, ch)] = [row[k] for row in travel]
 
@@ -1190,11 +1190,10 @@ def make_rebased_twin(take_name: str, cfg: dict, amount: Optional[float] = None,
             camera.apply_curves(twin, curves, family, cam_cfg, start, character)
             span = max(max(abs(v) for v in row) for row in travel) if travel else 0.0
             sm = ("smoothed over %d frames" % smooth_frames) if smooth_frames > 1 else "not smoothed"
-            cam_msg = "camera follows the head: travel %g %% (up to %.2f cm, blend back %g s), rotation %g %%, %s" % (
-                round(amount * 100.0, 1), span, blend_back_s, round(rotation_amount * 100.0, 1), sm)
-            end_off = max(abs(v) for v in travel[-1]) if travel else 0.0
-            if end_off > 0.01:
-                cam_msg += "; WARNING: the camera ends %.2f cm off its zero pose (no blend back)" % end_off
+            cam_msg = ("camera follows the head: travel %g %% (up to %.2f cm), rotation %g %%, %s, blend back %d frames"
+                       % (round(amount * 100.0, 1), span, round(rotation_amount * 100.0, 1), sm, blend_back_frames))
+            if blend_back_frames == 0:
+                cam_msg += camera.end_off_warning(curves, family)
         if "after_camera" in hooks:
             hooks["after_camera"]()
         msgs = ["'%s' re-based from '%s' (%d frames): root on its zero pose, %s pinned to the camera" % (
