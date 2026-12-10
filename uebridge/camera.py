@@ -128,6 +128,15 @@ def root_rest_rotation(root) -> list:
     return r
 
 
+def root_zero_global(root) -> list:
+    """fb list of the top joint's global matrix on its ZERO pose (Lcl translation / rotation 0, scale 1): the rest rotation
+    at the parent's position (the origin without a parent). The rest frame the rig and a re-based 1P twin use."""
+    t = [0.0, 0.0, 0.0]
+    if root.Parent is not None:
+        t = cm.trans_of(_global(root.Parent))
+    return cm.to_fb(cm.make_transform(root_rest_rotation(root), t))
+
+
 def _global(model) -> list:
     m = FBMatrix()
     model.GetMatrix(m)
@@ -535,9 +544,12 @@ def _key_vector(prop, start: int, columns) -> None:
         _key_curve(node.Nodes[i].FCurve, start, col)
 
 
-def apply_curves(take_name: str, curves: dict, family: str, cam_cfg: dict, start: int, character=None) -> int:
+def apply_curves(take_name: str, curves: dict, family: str, cam_cfg: dict, start: int, character=None,
+                 rotation_only: bool = False) -> int:
     """Inverse of curves_for_export: replaces camera_CTRL's local translation / rotation keys (and the gate properties that
-    are in `curves`) in that take with one key per frame from `start`. Returns the frame count."""
+    are in `curves`) in that take with one key per frame from `start`. Returns the frame count. rotation_only: the
+    translation keys are left as they are (the local rotation does not depend on the position: the rig's parents only
+    follow the root)."""
     ch = _character(character)
     root = _top_joint(ch)
     ctrl = _ctrl_for(root)
@@ -573,7 +585,8 @@ def apply_curves(take_name: str, curves: dict, family: str, cam_cfg: dict, start
             for k in range(3):
                 tcols[k].append(t[k])
                 rcols[k].append(e[k])
-        _key_vector(ctrl.Translation, frames[0], tcols)
+        if not rotation_only:
+            _key_vector(ctrl.Translation, frames[0], tcols)
         _key_vector(ctrl.Rotation, frames[0], rcols)
         for nm in property_names(cam_cfg):
             if nm in curves:
@@ -595,6 +608,22 @@ def _follow_cfg(cam_cfg: dict) -> dict:
     if not isinstance(f, dict):
         raise BridgeError("The project config has no camera.follow (position_joints, rotation_joint, amount, ...)")
     return f
+
+
+def rebase_config(cam_cfg: dict) -> Optional[dict]:
+    """{"pin_joint", "pin_rest_game"} when camera.follow asks for re-based 1P twins ("rebase": true with pin_joint and
+    pin_rest_cm {forward, right, up}), else None (twins are plain copies)."""
+    f = (cam_cfg or {}).get("follow")
+    if not isinstance(f, dict) or not f.get("rebase"):
+        return None
+    pin, rest = f.get("pin_joint"), f.get("pin_rest_cm")
+    if not pin or not isinstance(rest, dict):
+        return None
+    try:
+        game = [float(rest["forward"]), float(rest["right"]), float(rest["up"])]
+    except (KeyError, TypeError, ValueError):
+        raise BridgeError("camera.follow.pin_rest_cm needs numbers forward / right / up, not %r" % (rest,))
+    return {"pin_joint": str(pin), "pin_rest_game": game}
 
 
 def head_follow_curves(take_name: str, family: str, cam_cfg: dict, start=None, stop=None, amount=None,
@@ -637,8 +666,10 @@ def head_follow_curves(take_name: str, family: str, cam_cfg: dict, start=None, s
 def bake_head_follow(take_name: str, family: str, cam_cfg: dict, character=None, start=None, stop=None, amount=None,
                      rotation_amount=None, smooth_frames=None) -> str:
     """head_follow_curves keyed onto camera_CTRL in that take (apply_curves: translation / rotation only, no gates).
-    Returns a one-line message."""
+    Returns a one-line message. With re-basing on (rebase_config) only the ROTATION is re-baked: the position was set when
+    the twin was made and the body is pinned to it."""
     fol = _follow_cfg(cam_cfg)
+    rotation_only = rebase_config(cam_cfg) is not None
     amount = float(fol.get("amount", 1.0) if amount is None else amount)
     rotation_amount = float(fol.get("rotation_amount", 1.0) if rotation_amount is None else rotation_amount)
     smooth_frames = int(fol.get("smooth_frames", 0) if smooth_frames is None else smooth_frames)
@@ -647,13 +678,18 @@ def bake_head_follow(take_name: str, family: str, cam_cfg: dict, character=None,
         raise BridgeError("No take named '%s'" % take_name)
     s = sc.take_span(take)[0] if start is None else int(start)
     curves = head_follow_curves(take_name, family, cam_cfg, s, stop, amount, rotation_amount, smooth_frames, character)
-    n = apply_curves(take_name, curves, family, cam_cfg, s, character)
+    n = apply_curves(take_name, curves, family, cam_cfg, s, character, rotation_only=rotation_only)
     sm = ("smoothed over %d frames" % smooth_frames) if smooth_frames > 1 else "not smoothed"
     axes = fol.get("position_axes")
     off = [a for a in ("x", "y", "z") if axes is not None and a not in [str(v).lower() for v in axes]]
     if not fol.get("roll", True):
         off.append("roll")
+    if rotation_only:
+        off = [a for a in off if a == "roll"]
     zeroed = (", %s kept at 0" % " / ".join(off)) if off else ""
+    if rotation_only:
+        return ("camera follows the head: rotation %g %%, %s%s, %d frames; position left as baked with the twin "
+                "(re-basing is on: the body is pinned to the camera)" % (round(rotation_amount * 100.0, 1), sm, zeroed, n))
     return "camera follows the head: position %g %%, rotation %g %%, %s%s, %d frames" % (
         round(amount * 100.0, 1), round(rotation_amount * 100.0, 1), sm, zeroed, n)
 

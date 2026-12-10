@@ -552,6 +552,14 @@ class BridgeWindow(QtWidgets.QMainWindow):
             spin.setToolTip(tip)
             grid.addWidget(QtWidgets.QLabel(label), i, 0)
             grid.addWidget(spin, i, 1)
+        self.follow_blend = QtWidgets.QDoubleSpinBox()
+        self.follow_blend.setRange(0.0, 5.0)
+        self.follow_blend.setSingleStep(0.05)
+        self.follow_blend.setDecimals(2)
+        self.follow_blend.setToolTip("Re-based twin: seconds over which the camera's travel eases back to its zero pose "
+                                     "at the end of the take (0 = no blend back)")
+        grid.addWidget(QtWidgets.QLabel("Blend back (s)"), 3, 0)
+        grid.addWidget(self.follow_blend, 3, 1)
         grid.setColumnStretch(2, 1)
         fl.addLayout(grid)
         self.follow_btn = QtWidgets.QPushButton("Bake onto 1P takes")
@@ -752,12 +760,14 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.follow_row.setToolTip(self._follow_why)
         if fol:
             # Defaults from the config only when they change, so a refresh keeps the user's numbers.
-            key = (fol.get("amount", 1.0), fol.get("rotation_amount", 1.0), fol.get("smooth_frames", 0))
+            key = (fol.get("amount", 1.0), fol.get("rotation_amount", 1.0), fol.get("smooth_frames", 0),
+                   fol.get("blend_back_s", 0.25))
             if key != self._follow_defaults:
                 self._follow_defaults = key
                 self.follow_pos.setValue(int(round(float(key[0]) * 100)))
                 self.follow_rot.setValue(int(round(float(key[1]) * 100)))
                 self.follow_smooth.setValue(int(key[2]))
+                self.follow_blend.setValue(float(key[3]))
         self.update_targets()
         self._update_view()
         self._update_face()
@@ -1163,7 +1173,9 @@ class BridgeWindow(QtWidgets.QMainWindow):
     def make_twins(self) -> List[str]:
         if not self.twin_btn.isEnabled():
             return []
-        lines = self.model.make_twins(self.targets("twin")[1])
+        nums = ((self.follow_pos.value() / 100.0, self.follow_rot.value() / 100.0, self.follow_smooth.value(),
+                 self.follow_blend.value()) if self.follow_row.isEnabled() else ())
+        lines = self.model.make_twins(self.targets("twin")[1], *nums)
         self.fp_result.setText("\n".join(lines))
         self.refresh()
         return lines

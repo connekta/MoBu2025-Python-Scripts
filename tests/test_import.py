@@ -411,6 +411,125 @@ def t_twin_real(ctx, take):
     return msg
 
 
+# MARK: Re-based twins
+
+def _rebase_cfg(amount=None) -> dict:
+    """The project's config (run_tests.ps1 -ProjectRoot) with camera.follow.amount replaced when `amount` is given."""
+    import copy
+    from test_face import _cfg
+    cfg = copy.deepcopy(_cfg())
+    fol = cfg["camera"]["follow"]
+    assert fol.get("rebase") and fol.get("pin_joint") == "spine_04", "project follow has no re-basing: %s" % fol
+    if amount is not None:
+        fol["amount"] = amount
+    return cfg
+
+
+def _key_gate(take, ctrl, name, start, stop) -> None:
+    """A non-body animated property of the 3P take: `name` on camera_CTRL keyed 0 -> 1 on the BASE layer."""
+    sysm = FBSystem()
+    sysm.CurrentTake = take
+    layer = take.GetCurrentLayer()
+    take.SetCurrentLayer(0)
+    p = ctrl.PropertyList.Find(name)
+    if not p.IsAnimated():
+        p.SetAnimated(True)
+    fc = p.GetAnimationNode().FCurve
+    for f, v in ((start, 0.0), (stop, 1.0)):
+        k = fc.KeyAdd(sc.frame_time(f), v)
+        fc.Keys[k].Interpolation = FBInterpolation.kFBInterpolationLinear
+    take.SetCurrentLayer(layer)
+
+
+def t_rebase(ctx, take, amount):
+    """make_rebased_twin on a real take: root on its zero pose, the pin on P_rest + the camera's travel, the body rigid
+    against the 3P take, camera ends at 0, nothing left behind, the 3P take untouched, a non-body property carried over."""
+    from uebridge import camera
+    from uebridge import camera_math as cm
+    sysm = FBSystem()
+    cfg = _rebase_cfg(amount)
+    cam_cfg = cfg["camera"]
+    amount = float(cam_cfg["follow"]["amount"])
+    pin_rest = cam_cfg["follow"]["pin_rest_cm"]
+    camera.ensure_camera_rig(cam_cfg)
+    src = sc.find_take(take)
+    s, e = sc.take_span(src)
+    frames = list(range(s, e + 1))
+    joints = sc.joints_of()
+    by = {j.Name: j for j in joints}
+    root, pin, hand = joints[0], by["spine_04"], by["hand_r"]
+    _key_gate(src, camera.find_rig()["ctrl"], "cam_dip_off", s, e)
+    sysm.CurrentTake = src
+    g3 = sc.sample_globals([root, pin, hand], frames)
+    gate3 = camera.curves_for_export(take, joints, s, e, "act", cam_cfg)["cam_dip_off"]
+    before = sc.snapshot()
+    offs = _offsets()
+    n_models = len([c for c in sysm.Scene.Components if isinstance(c, FBModel)])
+    t0 = time.time()
+    name, msg = im.make_rebased_twin(take, cfg)
+    secs = time.time() - t0
+    after = sc.snapshot()
+    # (a) nothing else changed: other takes' curves and control poses, constraints, characters, models
+    cc = [k for k, h in before["curves"].items() if after["curves"].get(k) != h]
+    assert not cc, "%d curves of existing takes changed: %s" % (len(cc), cc[:6])
+    # Joints without a control (center_of_mass, interaction) keep the re-based keys in the twin; their channels become
+    # animated, so other takes gain EMPTY curves for them (as an import to joints does): nothing changes what they play.
+    empty = hashlib.md5(b"").hexdigest()
+    old_takes = set(t[0] for t in before["takes"])
+    new_curves = [k for k in after["curves"] if k not in before["curves"] and k.split("|")[0] in old_takes]
+    assert all(after["curves"][k] == empty for k in new_curves), "other takes gained keys: %s" % [
+        k for k in new_curves if after["curves"][k] != empty][:6]
+    pp = [k for k, v in before["poses"].items() if after["poses"].get(k) != v]
+    assert not pp, "%d control poses of existing takes changed: %s" % (len(pp), pp[:4])
+    for k in ("constraints", "chars", "selected", "user_props"):
+        assert before[k] == after[k], "%s changed" % k
+    assert not _offsets_diff(offs, _offsets()), "constraint offsets changed"
+    assert len([c for c in sysm.Scene.Components if isinstance(c, FBModel)]) == n_models, "model count changed"
+    assert not [c for c in sysm.Scene.Constraints if c.Name.startswith(im.TEMP_PREFIX)], "temp constraints left"
+    tw = sc.find_take(name)
+    assert tw.GetLayerCount() == 1, "twin has %d layers" % tw.GetLayerCount()
+    assert sc.take_span(tw) == (s, e), "twin span %s" % (sc.take_span(tw),)
+    assert sysm.CurrentTake.Name == name, "current take %s" % sysm.CurrentTake.Name
+    # (b) the twin's motion
+    sysm.CurrentTake = tw
+    gt = sc.sample_globals([root, pin, hand], frames)
+    exp = camera.curves_for_export(name, joints, s, e, "act", cam_cfg)
+    zero = camera.root_zero_global(root)
+    wr = max(abs(m[12 + k] - zero[12 + k]) for m in gt[root.LongName] for k in range(3))
+    wrr = max(abs(m[k] - zero[k]) for m in gt[root.LongName] for k in range(11))
+    assert wr <= 0.01 and wrr <= 1.75e-4, "root not on its zero pose: %.4f cm, rot element %.2e" % (wr, wrr)
+    for c in ("act_x", "act_y"):
+        assert abs(exp[c][0]) < 1e-3 and abs(exp[c][-1]) < 1e-3, "%s ends %s %s" % (c, exp[c][0], exp[c][-1])
+    assert max(map(abs, exp["act_z"])) < 1e-3 and max(map(abs, exp["act_roll"])) < 1e-3, "act_z / act_roll not 0"
+    travel = max(abs(v) for c in ("act_x", "act_y") for v in exp[c])
+    if amount == 0.0:
+        assert travel < 1e-3, "camera travels %.4f cm at amount 0" % travel
+    else:
+        assert travel > 0.01, "camera does not travel at amount %s (%.4f cm)" % (amount, travel)
+    f0 = cm.character_frame(cm.from_fb(zero), camera.root_rest_rotation(root))
+    rest_m = cm.game_to_mobu([pin_rest["forward"], pin_rest["right"], pin_rest["up"]])
+    wp = 0.0
+    for i in range(len(frames)):
+        a = cm.game_to_mobu([exp["act_x"][i], exp["act_y"][i], exp["act_z"][i]])
+        want = cm.mat_vec(f0, [r + d for r, d in zip(rest_m, a)] + [1.0])[:3]
+        wp = max(wp, max(abs(gt[pin.LongName][i][12 + k] - want[k]) for k in range(3)))
+    assert wp <= 0.1, "pin off P_rest + travel by %.4f cm" % wp
+    assert "WARNING" not in msg, msg
+    wrot, woff = 0.0, 0.0
+    for i in sorted({0, len(frames) // 4, len(frames) // 2, 3 * len(frames) // 4, len(frames) - 1}):
+        a, b = gt[pin.LongName][i], g3[pin.LongName][i]
+        wrot = max(wrot, max(abs(a[k] - b[k]) for k in range(11)))
+        oa = [gt[hand.LongName][i][12 + k] - a[12 + k] for k in range(3)]
+        ob = [g3[hand.LongName][i][12 + k] - b[12 + k] for k in range(3)]
+        woff = max(woff, max(abs(x - y) for x, y in zip(oa, ob)))
+    assert wrot <= 8.7e-4 and woff <= 0.1, "body not rigid vs 3P: pin rot element %.2e, hand offset %.4f cm" % (wrot, woff)
+    # (c) carried over: the gate keyed on the 3P take
+    wg = max(abs(x - y) for x, y in zip(exp["cam_dip_off"], gate3))
+    assert wg < 1e-6 and max(gate3) > 0.9, "gate not carried over: %.2e (3P max %.3f)" % (wg, max(gate3))
+    return "%.1f s; travel %.2f cm; root %.1e cm, pin %.4f cm, pin rot %.1e, hand offset %.4f cm; empty curves gained by "         "existing takes: %s | %s" % (secs, travel, wr, wp, wrot, woff,
+                                     sorted(set(k.split("|")[2] + "." + k.split("|")[3] for k in new_curves))[:8], msg)
+
+
 # MARK: Drafts
 
 class _FakeCamera:
@@ -583,6 +702,8 @@ def all_tests() -> list:
         ("real:IMP:fail_markers", "real", lambda c: t_fail_midway(c, "Attack_01", "after_markers")),
         ("real:IMP:fail_rig", "real", lambda c: t_fail_midway(c, "Attack_01", "after_rig")),
         ("real:IMP:twin:Attack_02", "real", lambda c: t_twin_real(c, "Attack_02")),
+        ("real:IMP:rebase:Attack_01", "real", lambda c: t_rebase(c, "Attack_01", None)),
+        ("real:IMP:rebase_static:Attack_02", "real", lambda c: t_rebase(c, "Attack_02", 0.0)),
         ("rig:IMP:old_into_rig", "rig", t_rig_old),
         ("rig:IMP:nan_hands_stay_visible", "rig", t_nan_hands_stay_visible),
     ]

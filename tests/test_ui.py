@@ -14,6 +14,7 @@ from pyfbsdk import *  # noqa: E402,F401,F403
 from PySide6 import QtCore, QtWidgets  # noqa: E402
 
 from uebridge import project as pj  # noqa: E402
+from uebridge import scene as sc  # noqa: E402
 from uebridge import scenefile as sf  # noqa: E402
 from uebridge.ui import model as m  # noqa: E402
 from uebridge.ui import window as uw  # noqa: E402
@@ -383,32 +384,48 @@ def _base_keys(take_name, model_name):
         sysm.CurrentTake = cur_take
 
 
+def _cam_curve_hashes(take_name, prop):
+    snap = sc.snapshot()
+    return {k: v for k, v in snap["curves"].items() if k.startswith("%s|0|camera_CTRL|%s|" % (take_name, prop))}
+
+
 def uir_twin_follow(ctx):
-    """make_twins through the model with camera.follow on_twin: no rig = said so, twin kept; with the rig = baked."""
+    """make_twins through the model. The project config re-bases (camera.follow.rebase): no rig = body re-based, camera
+    left at rest, said so; with the rig = re-based + camera baked; "Bake onto 1P takes" then changes the camera's
+    rotation only. rebase off = the old plain copy + head-follow bake."""
     root = make_project(ctx)
     open_in_project(ctx, root)
     model = m.BridgeModel()
     model.reload()
     assert not model.error, model.error
     fol = model.follow_config()
-    assert fol and fol.get("on_twin"), "the project config has no camera.follow with on_twin: %s" % fol
+    assert fol and fol.get("on_twin") and fol.get("rebase"), "the project config does not re-base twins: %s" % fol
     lines = model.make_twins(["Attack_01"])
-    assert len(lines) == 1 and "no camera control in this scene" in lines[0], lines
+    assert len(lines) == 1 and "re-based from" in lines[0] and "no camera control in this scene" in lines[0], lines
     assert "Attack_01_1P" in [t.Name for t in FBSystem().Scene.Takes], "twin missing without a rig"
     assert "Camera control done" in model.ensure_camera(), "rig build failed"
-    lines2 = model.make_twins(["Attack_02"])
-    assert len(lines2) == 1 and "follows the head" in lines2[0], lines2
+    lines2 = model.make_twins(["Attack_02"], 0.3, 0.3, 5, 0.25)
+    assert len(lines2) == 1 and "re-based from" in lines2[0] and "follows the head: travel 30 %" in lines2[0], lines2
+    assert sc.find_take("Attack_02_1P").GetLayerCount() == 1, "re-based twin has several layers"
     keys = _base_keys("Attack_02_1P", "camera_CTRL")
     assert keys > 0, "camera_CTRL has no keys in Attack_02_1P"
     assert _base_keys("Attack_02", "camera_CTRL") == 0, "the 3P take's camera_CTRL got keys"
+    t_before, r_before = _cam_curve_hashes("Attack_02_1P", "Lcl Translation"), _cam_curve_hashes("Attack_02_1P", "Lcl Rotation")
     lines3 = model.bake_head_follow(["Attack_02_1P", "Attack_01"], 0.5, 0.5, 3)
-    assert "follows the head: position 50 %" in lines3[0] and "not a first-person take" in lines3[1], lines3
+    assert "follows the head: rotation 50 %" in lines3[0] and "position left as baked" in lines3[0], lines3
+    assert "not a first-person take" in lines3[1], lines3
+    assert _cam_curve_hashes("Attack_02_1P", "Lcl Translation") == t_before and t_before, "the bake changed the position"
+    assert _cam_curve_hashes("Attack_02_1P", "Lcl Rotation") != r_before, "the bake did not change the rotation"
     w = _win()
     assert w.follow_row.isEnabled(), w.follow_row.toolTip()
-    vals = (w.follow_pos.value(), w.follow_rot.value(), w.follow_smooth.value())
-    assert vals == (int(round(fol["amount"] * 100)), int(round(fol["rotation_amount"] * 100)), fol["smooth_frames"]), vals
+    vals = (w.follow_pos.value(), w.follow_rot.value(), w.follow_smooth.value(), w.follow_blend.value())
+    assert vals == (int(round(fol["amount"] * 100)), int(round(fol["rotation_amount"] * 100)), fol["smooth_frames"],
+                    fol.get("blend_back_s", 0.25)), vals
     _close(w)
-    return "%s | %s | %d keys | %s | spins %s" % (lines[0][-60:], lines2[0][-110:], keys, lines3, vals)
+    model.cfg["camera"]["follow"]["rebase"] = False
+    lines4 = model.make_twins(["Emote_SwordPoint"])
+    assert len(lines4) == 1 and "copied from" in lines4[0] and "follows the head: position" in lines4[0], lines4
+    return "%s | %s | %d keys | %s | spins %s | %s" % (lines[0][-60:], lines2[0][-150:], keys, lines3, vals, lines4[0][-80:])
 
 
 def uir_face_tab(ctx):

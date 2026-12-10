@@ -343,6 +343,86 @@ def follow_curves(root_globals: Sequence[Sequence[float]], eye_globals: Sequence
     return {name: col for name, col in zip(curve_names(family), cols)}
 
 
+# MARK: Re-base a take to the camera (first-person twin)
+
+def blend_back_weights(n: int, blend_frames: float) -> List[float]:
+    """Per frame weight of the camera's travel: 1, then over the last `blend_frames` frames a smoothstep ease to exactly 0
+    on the last frame. blend_frames >= n - 1: the ease spans the whole take; <= 0: no blend back (all 1)."""
+    if n <= 0:
+        return []
+    last = n - 1
+    if blend_frames <= 0.0 or last == 0:
+        return [1.0] * n
+    start = max(0.0, last - float(blend_frames))
+    span = last - start
+    out = []
+    for i in range(n):
+        if i <= start:
+            out.append(1.0)
+        else:
+            x = min(1.0, (i - start) / span)
+            out.append(1.0 - x * x * (3.0 - 2.0 * x))
+    out[-1] = 0.0
+    return out
+
+
+def rebase_globals(joint_globals: Dict[str, Sequence[Sequence[float]]], root: str, pin: str,
+                   root_zero_fb: Sequence[float], root_rest_rot, pin_rest_game: Sequence[float], amount: float = 0.0,
+                   smooth_frames: int = 0, position_axes: Optional[Sequence[str]] = None,
+                   blend_frames: float = 0.0) -> tuple:
+    """A take's joint globals (fb lists per frame) re-based to a static first-person camera. Returns
+    (new globals {name: [fb per frame]}, travel [[x, y, z] per frame, game axes, cm]).
+
+    The character frame is the root on its zero pose (root_zero_fb, the same every frame; no root motion). d(t) = the pin's
+    position in that frame; travel a(t) = amount x smooth(d(t) - d(first)) x w(t) on position_axes only (None = all), with
+    a(first) = 0 exactly and w = blend_back_weights(n, blend_frames) (eases the travel back to exactly 0 on the last frame;
+    blend_frames 0 = no blend back, the camera may end off zero). Every joint but the root moves by the same world vector
+    P_rest + a(t) - pin(t): rotations and offsets to the pin are kept, so the pin sits at P_rest + a(t)."""
+    names = list(joint_globals)
+    if root not in joint_globals or pin not in joint_globals:
+        raise ValueError("rebase: no globals for %s" % ", ".join(n for n in (root, pin) if n not in joint_globals))
+    n = len(joint_globals[pin])
+    bad = [k for k in names if len(joint_globals[k]) != n]
+    if bad:
+        raise ValueError("rebase: frame counts differ (%s)" % ", ".join(bad[:6]))
+    keep = set(CHANNELS[:3] if position_axes is None else [str(a).lower() for a in position_axes])
+    if keep - set(CHANNELS[:3]):
+        raise ValueError("position_axes: %s are not x / y / z" % sorted(keep - set(CHANNELS[:3])))
+    f0 = character_frame(from_fb(root_zero_fb), as_rot3(root_rest_rot))
+    inv0 = rigid_inverse(f0)
+    rest_m = game_to_mobu([float(v) for v in pin_rest_game])
+    d = [mobu_to_game(mat_vec(inv0, [float(g[12]), float(g[13]), float(g[14]), 1.0])[:3]) for g in joint_globals[pin]]
+    w = blend_back_weights(n, blend_frames)
+    cols = []
+    for k in range(3):
+        if CHANNELS[k] in keep and n:
+            sm = smooth([row[k] - d[0][k] for row in d], smooth_frames)
+            col = [float(amount) * (v - sm[0]) * wi for v, wi in zip(sm, w)]
+            col[0] = 0.0
+            cols.append(col)
+        else:
+            cols.append([0.0] * n)
+    travel = [[cols[0][i], cols[1][i], cols[2][i]] for i in range(n)]
+    shift = []
+    for i in range(n):
+        want = mat_vec(f0, [a + b for a, b in zip(rest_m, game_to_mobu(travel[i]))] + [1.0])[:3]
+        pin_t = joint_globals[pin][i]
+        shift.append([want[k] - float(pin_t[12 + k]) for k in range(3)])
+    out: Dict[str, List[List[float]]] = {}
+    for name in names:
+        if name == root:
+            out[name] = [[float(x) for x in root_zero_fb] for _ in range(n)]
+            continue
+        col = []
+        for i, g in enumerate(joint_globals[name]):
+            m = [float(x) for x in g]
+            for k in range(3):
+                m[12 + k] += shift[i][k]
+            col.append(m)
+        out[name] = col
+    return out, travel
+
+
 def from_curves(curves: Dict[str, Sequence[float]], family: str, cam_cfg: dict) -> List[dict]:
     """Inverse of to_curves: per frame {"t": xyz, "R": 3x3, "euler_xyz": rx ry rz, "matrix": 4x4} of the control relative
     to the character frame, in MotionBuilder axes (t includes the rest eye position). Missing channels count as 0."""

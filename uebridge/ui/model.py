@@ -653,17 +653,26 @@ class BridgeModel:
         parts.append("unchanged: %d" % len(rep.get("unchanged") or []))
         return "Camera control done. " + "; ".join(parts)
 
-    def make_twins(self, takes: List[str]) -> List[str]:
+    def make_twins(self, takes: List[str], amount: Optional[float] = None, rotation_amount: Optional[float] = None,
+                   smooth_frames: Optional[int] = None, blend_back_s: Optional[float] = None) -> List[str]:
+        """One 1P twin per take. With camera.follow.rebase the twin is re-based to the camera (importer.make_rebased_twin,
+        the numbers are the tab's; None = the config's), else a plain copy plus the head-follow bake (on_twin)."""
         mod, why = optional_module("importer", IMPORTER_ATTRS)
         if mod is None:
             return ["1P twin " + why]
         if not takes:
             return [NO_TARGET]
         lines = []
-        follow = bool((self.follow_config() or {}).get("on_twin"))
+        fol = self.follow_config() or {}
+        rebase = bool(fol.get("rebase")) and callable(getattr(mod, "make_rebased_twin", None))
+        follow = bool(fol.get("on_twin")) and not rebase
         for t in takes:
             try:
-                twin, msg = mod.make_twin(t, self.cfg)
+                if rebase:
+                    twin, msg = mod.make_rebased_twin(t, self.cfg, amount=amount, rotation_amount=rotation_amount,
+                                                      smooth_frames=smooth_frames, blend_back_s=blend_back_s)
+                else:
+                    twin, msg = mod.make_twin(t, self.cfg)
                 line = "%s -> %s%s" % (t, twin, (": " + msg) if msg else "")
             except BridgeError as e:
                 lines.append("%s: %s" % (t, e))

@@ -3,7 +3,8 @@ camera drafts.
 
 Steps of import_fbx_as_take: prepare_fbx (FBX SDK: joints only, Y-up, cm, one take) -> the file's joint globals keyed onto the scene joints in a new take ->
 motion onto the controls (markers through temporary reverse constraints, body through HumanIK PlotAnimation) ->
-joint keys removed from the new take -> measured against the file.
+joint keys removed from the new take -> measured against the file. make_rebased_twin runs the same steps after the
+first (_globals_onto_take) on globals computed from a 3P take (camera_math.rebase_globals).
 """
 import os
 import shutil
@@ -567,14 +568,15 @@ def _key_vector(prop, frames: list, col: list) -> None:
             fc.KeyAdd(sc.frame_time(f), vec[k])
 
 
-def _key_file_motion(take, joints, file_globals: dict, frames: list, prepared: str) -> dict:
+def _key_file_motion(take, joints, file_globals: dict, frames: list, locals_fn) -> dict:
     """Key each joint's local T/R/S in the CURRENT take so that its global matrix equals the file's at every frame.
     Locals come from MotionBuilder itself (SetMatrix global, GetVector local) so the scene's pre-rotations and pivots are
     honoured; the joints' base values are restored afterwards (other takes show them where they have no keys).
 
-    A joint scaled to zero has no usable global matrix: at those frames it (and its children) get the file's own local
-    T/R and scale 1 ("safe" pose, so markers below can still be plotted); the true local scales are returned
-    ({joint LongName: [local scale per frame]}, every joint) and written back by _apply_true_scales."""
+    A joint scaled to zero has no usable global matrix: at those frames it (and its children) get the source's own local
+    T/R (locals_fn(names, frames) -> {name: [(T, R, S) per frame]}) and scale 1 ("safe" pose, so markers below can still
+    be plotted); the true local scales are returned ({joint LongName: [local scale per frame]}, every joint) and written
+    back by _apply_true_scales."""
     sysm = FBSystem()
     T, R, S = (FBModelTransformationType.kModelTranslation, FBModelTransformationType.kModelRotation,
                FBModelTransformationType.kModelScaling)
@@ -587,7 +589,7 @@ def _key_file_motion(take, joints, file_globals: dict, frames: list, prepared: s
             vals.append(FBVector3d(v[0], v[1], v[2]))
         saved[j.LongName] = vals
     degenerate = {j.Name for j in joints if any(_degenerate(m) for m in file_globals[j.Name])}
-    locals_ = read_locals(prepared, degenerate, frames) if degenerate else {}
+    locals_ = locals_fn(degenerate, frames) if degenerate else {}
     cols = {j.LongName: ([], [], []) for j in joints}
     true_scales = {j.LongName: [] for j in joints}
     levels = _depth_levels(joints)
@@ -767,6 +769,48 @@ def _measure(file_globals: dict, joints, frames: list) -> tuple:
     return (wt[0], ("%s@%s" % (wt[1], wt[2]) if wt[1] else ""), wr[0], ("%s@%s" % (wr[1], wr[2]) if wr[1] else ""), hidden)
 
 
+def _globals_onto_take(new_take, state: _State, character, joints, common, pairs: List[MarkerPair], wanted: dict,
+                       frames: list, locals_fn, to_controls: bool, hooks: dict) -> tuple:
+    """The part of an import after the wanted motion is known, shared with make_rebased_twin. `wanted`: {joint Name: [fb
+    list per frame]} for every joint of `common`; `new_take` is the CURRENT take with ONE layer (its base layer current);
+    `state` was filled by _remember before. Keys the joints, moves the motion onto the controls (to_controls), restores
+    the rig and settles the joints' keys. Returns (kept joint names, _measure tuple)."""
+    scene = FBSystem().Scene
+    for ch in scene.Characters:
+        ch.ActiveInput = False
+    for p in pairs:
+        for c in p.constraints:
+            c.Active = False
+    true_scales = _key_file_motion(new_take, common, wanted, frames, locals_fn)
+    if "after_keys" in hooks:
+        hooks["after_keys"]()
+    measured = None
+    if not to_controls:
+        # The joints' keys are the result; measured while the rig is still off (it overrides them when on).
+        _apply_true_scales(common, true_scales, frames)
+        for f in (frames[-1], frames[0]):
+            FBPlayerControl().Goto(sc.frame_time(f))
+            scene.Evaluate()
+        measured = _measure(wanted, common, frames)
+    _restore_rig(state)
+    if "after_take" in hooks:
+        hooks["after_take"]()
+
+    if to_controls:
+        _to_controls(new_take, state, character, pairs, frames, common, true_scales, hooks)
+        if "after_rig" in hooks:
+            hooks["after_rig"]()
+        kept = _settle(state, new_take, common, driven_joint_names(character, joints), [p.marker for p in pairs])
+    else:
+        kept = _settle(state, new_take, common, set(), [])
+    # CRITICAL: an Evaluate at the unchanged time after the plots left constraint-driven joints stale (run-verified:
+    # weapon_r 137 cm off at the first frame); moving the time forces a full evaluation.
+    for f in (frames[-1], frames[0]):
+        FBPlayerControl().Goto(sc.frame_time(f))
+        scene.Evaluate()
+    return kept, measured or _measure(wanted, common, frames)
+
+
 def import_fbx_as_take(fbx_path: str, take_name: Optional[str] = None, character=None, to_controls: bool = True,
                        work_dir: Optional[str] = None, _hooks: Optional[dict] = None) -> ImportResult:
     """Never raises. Adds the FBX's motion as a new take (appended, made current). With to_controls the motion ends on the
@@ -839,42 +883,11 @@ def import_fbx_as_take(fbx_path: str, take_name: Optional[str] = None, character
         while new_take.GetLayerCount() > 1:
             new_take.RemoveLayer(new_take.GetLayerCount() - 1)
         new_take.SetCurrentLayer(0)
-        for ch in scene.Characters:
-            ch.ActiveInput = False
-        for p in pairs:
-            for c in p.constraints:
-                c.Active = False
-        true_scales = _key_file_motion(new_take, common, file_globals, frames, info["path"])
-        if "after_keys" in hooks:
-            hooks["after_keys"]()
-        measured = None
-        if not to_controls:
-            # The joints' keys are the result; measured while the rig is still off (it overrides them when on).
-            _apply_true_scales(common, true_scales, frames)
-            for f in (res.stop, res.start):
-                FBPlayerControl().Goto(sc.frame_time(f))
-                scene.Evaluate()
-            measured = _measure(file_globals, common, frames)
-        _restore_rig(state)
-        if "after_take" in hooks:
-            hooks["after_take"]()
-
-        kept = []
-        if to_controls:
-            _to_controls(new_take, state, character, pairs, frames, common, true_scales, hooks)
-            if "after_rig" in hooks:
-                hooks["after_rig"]()
-            kept = _settle(state, new_take, common, driven_joint_names(character, joints), [p.marker for p in pairs])
-        else:
-            kept = _settle(state, new_take, common, set(), [])
+        prepared = info["path"]
+        kept, measured = _globals_onto_take(new_take, state, character, joints, common, pairs, file_globals, frames,
+                                            lambda names, fr: read_locals(prepared, names, fr), to_controls, hooks)
         res.kept_joint_keys = kept
-        # CRITICAL: an Evaluate at the unchanged time after the plots left constraint-driven joints stale (run-verified:
-        # weapon_r 137 cm off at the first frame); moving the time forces a full evaluation.
-        for f in (res.stop, res.start):
-            FBPlayerControl().Goto(sc.frame_time(f))
-            scene.Evaluate()
-
-        res.worst_cm, res.worst_joint, res.worst_rot, worst_rot_at, hidden = measured or _measure(file_globals, common, frames)
+        res.worst_cm, res.worst_joint, res.worst_rot, worst_rot_at, hidden = measured
         parts = ["take '%s' %d-%d (%d frames), %d joints" % (res.take_name, res.start, res.stop, res.frame_count, len(common))]
         parts.append(("%d markers + control rig keyed" % len(pairs)) if to_controls else
                      "keys on the joints only (the rig overrides them while its inputs and constraints are on)")
@@ -972,12 +985,9 @@ def move_take(take, index: int) -> bool:
     return [t.Name for t in sysm.Scene.Takes] == want
 
 
-def make_twin(take_name: str, cfg: dict) -> tuple:
-    """(twin_name, message). Copies the 3P take (keys, layers, range) to `<name><pair_suffix>` and files it under the
-    header `== <Label> 1P ==` mirroring the 3P take's group (`== 1P ==` before any header). The header is created
-    (an empty take) when missing. The twin becomes the current take. Raises BridgeError when refused."""
+def _twin_plan(take_name: str, cfg: dict) -> tuple:
+    """(source take, twin name, header label, header name) or BridgeError when a twin of `take_name` is refused."""
     suffix = (cfg or {}).get("pair_suffix", "_1P")
-    sysm = FBSystem()
     src = sc.find_take(take_name)
     if src is None:
         raise BridgeError("No take named '%s'" % take_name)
@@ -988,16 +998,14 @@ def make_twin(take_name: str, cfg: dict) -> tuple:
     twin = take_name + suffix
     if sc.find_take(twin) is not None:
         raise BridgeError("A take named '%s' exists already" % twin)
-    info = {t.name: t for t in tk.parse_takes([t.Name for t in sysm.Scene.Takes], suffix)}[take_name]
+    info = {t.name: t for t in tk.parse_takes([t.Name for t in FBSystem().Scene.Takes], suffix)}[take_name]
     label = (info.group_label + " 1P") if info.group_label else "1P"
-    header = "== %s ==" % label
+    return src, twin, label, "== %s ==" % label
 
-    sysm.CurrentTake = src
-    copy = src.CopyTake(twin)
-    if copy is None or sc.find_take(twin) is None:
-        raise BridgeError("CopyTake('%s') failed" % twin)
-    sysm.CurrentTake = copy
-    msgs = ["'%s' copied from '%s'" % (twin, take_name)]
+
+def _file_twin(copy, twin: str, label: str, header: str, msgs: list) -> None:
+    """Puts the twin take last in the group of header `header` (created, an empty take, when missing); notes in `msgs`."""
+    sysm = FBSystem()
     names = [t.Name for t in sysm.Scene.Takes]
     hdr_idx = next((i for i, n in enumerate(names) if tk.is_header(n) and tk.header_label(n) == label), None)
     if hdr_idx is None:
@@ -1024,7 +1032,215 @@ def make_twin(take_name: str, cfg: dict) -> tuple:
         msgs.append("could NOT move it under '%s'; it stays at position %d" % (
             names[hdr_idx], [t.Name for t in sysm.Scene.Takes].index(twin)))
     sysm.CurrentTake = copy
+
+
+def make_twin(take_name: str, cfg: dict) -> tuple:
+    """(twin_name, message). Copies the 3P take (keys, layers, range) to `<name><pair_suffix>` and files it under the
+    header `== <Label> 1P ==` mirroring the 3P take's group (`== 1P ==` before any header). The header is created
+    (an empty take) when missing. The twin becomes the current take. Raises BridgeError when refused."""
+    sysm = FBSystem()
+    src, twin, label, header = _twin_plan(take_name, cfg)
+    sysm.CurrentTake = src
+    copy = src.CopyTake(twin)
+    if copy is None or sc.find_take(twin) is None:
+        raise BridgeError("CopyTake('%s') failed" % twin)
+    sysm.CurrentTake = copy
+    msgs = ["'%s' copied from '%s'" % (twin, take_name)]
+    _file_twin(copy, twin, label, header, msgs)
     return twin, "; ".join(msgs)
+
+
+DEFAULT_BLEND_BACK_S = 0.25  # camera.follow.blend_back_s when missing
+REBASE_WARN_CM = 0.1  # a re-based twin whose joints miss the wanted motion by more is flagged (= the UI's import threshold)
+
+
+def _scene_locals(joints, frames: list) -> dict:
+    """{joint Name: [(T, R, S) per frame]} of the joints' local transforms in the CURRENT take (degenerate-joint fallback)."""
+    sysm = FBSystem()
+    pc = FBPlayerControl()
+    v = FBVector3d()
+    out = {j.Name: [] for j in joints}
+    kinds = (FBModelTransformationType.kModelTranslation, FBModelTransformationType.kModelRotation,
+             FBModelTransformationType.kModelScaling)
+    sc.preroll(frames[0])
+    for f in frames:
+        pc.Goto(sc.frame_time(f))
+        sysm.Scene.Evaluate()
+        for j in joints:
+            vals = []
+            for kind in kinds:
+                j.GetVector(v, kind, False)
+                vals.append([v[0], v[1], v[2]])
+            out[j.Name].append(tuple(vals))
+    return out
+
+
+def make_rebased_twin(take_name: str, cfg: dict, amount: Optional[float] = None, rotation_amount: Optional[float] = None,
+                      smooth_frames: Optional[int] = None, blend_back_s: Optional[float] = None, family: str = "cam",
+                      _hooks: Optional[dict] = None) -> tuple:
+    """(twin_name, message). A first-person twin RE-BASED to the camera (README §6): the root holds its zero pose on every
+    frame, every other joint moves rigidly so that camera.follow.pin_joint sits at pin_rest_cm + the camera's travel
+    (camera_math.rebase_globals: travel from the first frame, eased back to 0 over blend_back_s), and the camera gets that
+    travel plus the head's turn. The result is keyed onto the
+    controls with the import's machinery on a copy of the 3P take merged to ONE layer (everything that is not the body
+    carries over); no constraint, model or layer is left behind and the 3P take is untouched. Without a camera control
+    the camera stays at rest and the travel is 0. None numbers fall back to camera.follow. Raises BridgeError when
+    refused or when it fails (the twin is then removed and the scene restored)."""
+    from uebridge import camera
+    from uebridge import camera_math as cm
+    t0 = time.time()
+    cam_cfg = (cfg or {}).get("camera") or {}
+    fol = cam_cfg.get("follow") if isinstance(cam_cfg.get("follow"), dict) else {}
+    rb = camera.rebase_config(cam_cfg)
+    if rb is None:
+        raise BridgeError("camera.follow has no re-basing (rebase, pin_joint, pin_rest_cm)")
+    src, twin, label, header = _twin_plan(take_name, cfg)
+    character = sc.find_character()
+    if character is None:
+        raise BridgeError("The scene has no character; a re-based twin needs one")
+    joints = sc.joints_of(character)
+    by_name = {j.Name: j for j in joints}
+    root = joints[0]
+    pin = rb["pin_joint"]
+    head_name = fol.get("rotation_joint") or ""
+    missing = [n for n in (pin, head_name) if n not in by_name]
+    if missing:
+        raise BridgeError("camera.follow names joints the scene does not have: %s" % ", ".join(repr(n) for n in missing))
+    rig = camera.find_rig(character)
+    amount = float(fol.get("amount", 0.0) if amount is None else amount)
+    rotation_amount = float(fol.get("rotation_amount", 1.0) if rotation_amount is None else rotation_amount)
+    smooth_frames = int(fol.get("smooth_frames", 0) if smooth_frames is None else smooth_frames)
+    blend_back_s = max(0.0, float(fol.get("blend_back_s", DEFAULT_BLEND_BACK_S) if blend_back_s is None else blend_back_s))
+    if rig is None:
+        amount = 0.0
+    axes = fol.get("position_axes")
+    axes = None if axes is None else list(axes)
+    hooks = _hooks or {}
+    sysm = FBSystem()
+    scene = sysm.Scene
+    start, stop = sc.take_span(src)
+    frames = list(range(start, stop + 1))
+
+    # The 3P take's full evaluation (every layer), read before anything changes.
+    with sc.SceneGuard():
+        sysm.CurrentTake = src
+        sampled = sc.sample_globals(joints, frames)
+    g3p = {j.Name: sampled[j.LongName] for j in joints}
+    invalid = sorted(n for n, per in g3p.items() if any(x != x for m in per for x in m))
+    if root.Name in invalid or pin in invalid:
+        raise BridgeError("The root or the pin joint has no valid transform (NaN) in '%s'" % take_name)
+    common = [j for j in joints if j.Name not in invalid]
+    try:
+        wanted, travel = cm.rebase_globals({j.Name: g3p[j.Name] for j in common}, root.Name, pin,
+                                           camera.root_zero_global(root), camera.root_rest_rotation(root),
+                                           rb["pin_rest_game"], amount, smooth_frames, axes,
+                                           blend_back_s * float(scene_fps() or 30.0))
+    except ValueError as e:
+        raise BridgeError("camera.follow: %s" % e)
+    degenerate = [j for j in common if any(_degenerate(m) for m in wanted[j.Name])]
+    pre_locals = {}
+    if degenerate:
+        with sc.SceneGuard():
+            sysm.CurrentTake = src
+            pre_locals = _scene_locals(degenerate, frames)
+    curves = None
+    if rig is not None:
+        zero = camera.root_zero_global(root)
+        try:
+            curves = cm.follow_curves([zero] * len(frames), [wanted[pin]], g3p[head_name], camera.root_rest_rotation(root),
+                                      family, 0.0, rotation_amount, smooth_frames, axes, bool(fol.get("roll", True)))
+        except ValueError as e:
+            raise BridgeError("camera.follow: %s" % e)
+        for k, ch in enumerate(("x", "y", "z")):
+            curves["%s_%s" % (family, ch)] = [row[k] for row in travel]
+
+    state = _State()
+    prev_take = sysm.CurrentTake
+    prev_time = FBTime(sysm.LocalTime)
+    selected = [m.LongName for m in sc._selected_models()]
+    models_before = set(m.LongName for m in _all_models())
+    headers_before = set(t.Name for t in scene.Takes)
+    pairs = [p for p in marker_pairs(joints) if p.joint.Name in set(j.Name for j in common)]
+    copy = None
+    ok = False
+    try:
+        _remember(state, common + [p.marker for p in pairs])
+        sysm.CurrentTake = src
+        copy = src.CopyTake(twin)
+        if copy is None or sc.find_take(twin) is None:
+            raise BridgeError("CopyTake('%s') failed" % twin)
+        sysm.CurrentTake = copy
+        layers = copy.GetLayerCount()
+        if layers > 1:
+            # CRITICAL: run-verified (Attack_02, 4 layers): every model's globals after this merge equal the 3P take's
+            # within 5e-5; the plot below writes on the base layer, so upper layers would add on top of the result.
+            copy.MergeLayers(FBAnimationLayerMergeOptions.kFBAnimLayerMerge_AllLayers_CompleteScene, True,
+                             FBMergeLayerMode.kFBMergeLayerModeAutomatic, True)
+            if copy.GetLayerCount() != 1:
+                raise BridgeError("Merging the twin's %d layers left %d" % (layers, copy.GetLayerCount()))
+        copy.SetCurrentLayer(0)
+        if "after_take" in hooks:
+            hooks["after_take"]()
+        kept, measured = _globals_onto_take(copy, state, character, joints, common, pairs, wanted, frames,
+                                            lambda names, fr: {n: pre_locals[n] for n in names}, True,
+                                            {k: v for k, v in hooks.items() if k != "after_take"})
+        worst_cm, worst_joint, worst_rot, worst_rot_at, _hidden = measured
+        cam_msg = "no camera control in this scene, camera left at rest (no travel)"
+        if curves is not None:
+            camera.apply_curves(twin, curves, family, cam_cfg, start, character)
+            span = max(max(abs(v) for v in row) for row in travel) if travel else 0.0
+            sm = ("smoothed over %d frames" % smooth_frames) if smooth_frames > 1 else "not smoothed"
+            cam_msg = "camera follows the head: travel %g %% (up to %.2f cm, blend back %g s), rotation %g %%, %s" % (
+                round(amount * 100.0, 1), span, blend_back_s, round(rotation_amount * 100.0, 1), sm)
+            end_off = max(abs(v) for v in travel[-1]) if travel else 0.0
+            if end_off > 0.01:
+                cam_msg += "; WARNING: the camera ends %.2f cm off its zero pose (no blend back)" % end_off
+        if "after_camera" in hooks:
+            hooks["after_camera"]()
+        msgs = ["'%s' re-based from '%s' (%d frames): root on its zero pose, %s pinned to the camera" % (
+            twin, take_name, len(frames), pin)]
+        if layers > 1:
+            msgs.append("%d layers merged into one" % layers)
+        msgs.append("%d markers + control rig keyed, worst %.3f cm (%s), rotation/scale %.2e (%s)" % (
+            len(pairs), worst_cm, worst_joint, worst_rot, worst_rot_at))
+        if worst_cm > REBASE_WARN_CM:
+            msgs.append("WARNING: the twin does NOT follow the re-based motion there (a joint the rig drives itself?)")
+        if invalid:
+            msgs.append("%d joints with NaN in the 3P take left out: %s" % (len(invalid), ", ".join(invalid[:8])))
+        if kept:
+            msgs.append("%d joints without a control keep keys: %s" % (len(kept), ", ".join(kept[:8])))
+        msgs.append(cam_msg)
+        _file_twin(copy, twin, label, header, msgs)
+        msgs.append("%.1f s" % (time.time() - t0))
+        ok = True
+        return twin, "; ".join(msgs)
+    finally:
+        if not ok:
+            try:
+                _restore_rig(state)
+                scene.Evaluate()
+                if prev_take is not None:
+                    sysm.CurrentTake = prev_take
+                for t in [t for t in scene.Takes if t.Name not in headers_before]:
+                    t.FBDelete()
+                for m in [m for m in _all_models() if m.LongName not in models_before]:
+                    m.FBDelete()
+                FBPlayerControl().Goto(prev_time)
+                scene.Evaluate()
+                _restore_animated(state)  # last: SetCandidate must come after every take switch and time change
+            except Exception:
+                traceback.print_exc()
+        try:
+            want = set(selected)
+            for m in sc._selected_models():
+                if m.LongName not in want:
+                    m.Selected = False
+            for m in _all_models():
+                if m.LongName in want and not m.Selected:
+                    m.Selected = True
+            scene.Evaluate()
+        except Exception:
+            pass
 
 
 # MARK: Drafts

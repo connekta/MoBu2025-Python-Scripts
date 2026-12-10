@@ -686,6 +686,8 @@ def f_follow_axes(ctx, take):
     the curves of all axes on; the bake and the export agree."""
     from test_face import _cfg
     pcfg = _cfg()["camera"]
+    # The plain head-follow bake: with re-basing on, the bake leaves the position alone (covered by real:UIr:twin_follow).
+    pcfg["follow"] = dict(pcfg["follow"], rebase=False)
     fol = pcfg["follow"]
     assert fol.get("position_axes") == ["x", "y"] and fol.get("roll") is False, "project follow: %s" % fol
     all_on = dict(pcfg, follow={k: v for k, v in fol.items() if k not in ("position_axes", "roll")})
@@ -705,6 +707,70 @@ def f_follow_axes(ctx, take):
     assert we[0] < 1e-3, "bake -> export differs: %.2e on %s at %s" % we
     return "%s | all on: z peak %.3f cm, roll peak %.3f deg; export err %.1e" % (
         msg, max(map(abs, ref[z])), max(map(abs, ref[roll])), we[0])
+
+
+# MARK: Re-base (pure)
+
+def m_rebase(ctx):
+    """camera_math.rebase_globals on a synthetic take with root motion (walks 5 cm / frame and turns): root constant on its
+    zero pose, pin at P_rest + a(t), a(t) 0 at both ends despite net travel, amount 0 = static, another joint keeps its
+    rotation and offset to the pin, no height change when z is left out."""
+    n = 20
+    rest = cm.euler_xyz_to_matrix(1.12, 0.0, 0.0)
+    zero = cm.to_fb(cm.make_transform(rest, [0.0, 0.0, 0.0]))
+    pin_off = cm.make_transform(cm.euler_xyz_to_matrix(-1.12, 0.0, 0.0), [0.5, 130.0, 2.0])
+    roots, pins, hands = [], [], []
+    for i in range(n):
+        r = cm.make_transform(cm.mat_mul(cm.euler_xyz_to_matrix(0.0, 2.0 * i, 0.0), rest), [1.0 * i, 0.3 * math.sin(i), 5.0 * i])
+        p = cm.mat_mul(r, cm.mat_mul(pin_off, cm.make_transform(cm.euler_xyz_to_matrix(3.0 * math.sin(0.4 * i), 0, 0),
+                                                                [0.0, 2.0 * math.sin(0.5 * i), 0.0])))
+        h = cm.mat_mul(p, cm.make_transform(cm.euler_xyz_to_matrix(10.0 * i, -5.0, 20.0), [20.0, -10.0, 30.0 + i]))
+        roots.append(cm.to_fb(r))
+        pins.append(cm.to_fb(p))
+        hands.append(cm.to_fb(h))
+    g = {"root": roots, "spine_04": pins, "hand_r": hands}
+    pin_rest = [0.8417, 0.0, 134.2162]
+    rest_m = cm.game_to_mobu(pin_rest)  # the character frame of the zero pose is the identity here
+    # independent reference of the unblended travel: pin since frame 0, game axes, smoothed, times amount
+    d = [cm.mobu_to_game([p[12], p[13], p[14]]) for p in pins]
+    rel = [cm.smooth([row[k] - d[0][k] for row in d], 5) for k in range(3)]
+    worst = 0.0
+    blend = 6.0  # frames
+    for amount, axes, bl in ((0.0, ["x", "y"], blend), (0.5, ["x", "y"], blend), (1.0, None, blend), (0.5, ["x", "y"], 0.0)):
+        out, travel = cm.rebase_globals(g, "root", "spine_04", zero, rest, pin_rest, amount, 5, axes, bl)
+        assert all(out["root"][i] == zero for i in range(n)), "root not on its zero pose"
+        assert travel[0] == [0.0, 0.0, 0.0], "travel starts at %s" % travel[0]
+        keep = [k for k, c in enumerate("xyz") if axes is None or c in axes]
+        for i in range(n):
+            want = [a + b for a, b in zip(rest_m, cm.game_to_mobu(travel[i]))]
+            e = max(abs(out["spine_04"][i][12 + k] - want[k]) for k in range(3))
+            worst = max(worst, e)
+            assert e < 1e-9, "pin off by %.2e at %d (amount %s)" % (e, i, amount)
+            for k in range(11):
+                assert abs(out["hand_r"][i][k] - hands[i][k]) < 1e-12 and abs(out["spine_04"][i][k] - pins[i][k]) < 1e-12,                     "rotation changed"
+            off3 = [hands[i][12 + k] - pins[i][12 + k] for k in range(3)]
+            off = [out["hand_r"][i][12 + k] - out["spine_04"][i][12 + k] for k in range(3)]
+            assert max(abs(a - b) for a, b in zip(off, off3)) < 1e-9, "hand offset to the pin changed at %d" % i
+            if i <= n - 1 - bl:  # before the blend window: exactly amount x smooth(rel)
+                for k in keep:
+                    assert abs(travel[i][k] - amount * rel[k][i]) < 1e-9, "travel %s at %d is not amount x rel" % (k, i)
+        if bl > 0:
+            assert travel[-1] == [0.0, 0.0, 0.0], "travel does not end on 0: %s" % travel[-1]
+        else:
+            assert all(abs(travel[-1][k] - amount * rel[k][-1]) < 1e-9 for k in keep), "no-blend end %s" % travel[-1]
+            assert max(abs(v) for v in travel[-1]) > 1.0, "premise: the motion has net travel"
+        if amount == 0.0:
+            assert all(v == 0.0 for row in travel for v in row), "amount 0 travels"
+            assert all(abs(out["spine_04"][i][12 + k] - rest_m[k]) < 1e-9 for i in range(n) for k in range(3)), "pin moved"
+        elif axes == ["x", "y"]:
+            assert all(row[2] == 0.0 for row in travel), "z travels while left out"
+            assert all(abs(out["spine_04"][i][13] - rest_m[1]) < 1e-9 for i in range(n)), "pin height changed"
+        else:
+            assert max(abs(row[2]) for row in travel) > 0.1, "z does not travel with all axes"
+    w = cm.blend_back_weights(n, 100.0)
+    assert w[0] == 1.0 and w[1] < 1.0 and w[-1] == 0.0 and all(a >= b for a, b in zip(w, w[1:])), "a blend longer than the take: %s" % w[:3]
+    return "pin worst %.1e cm over 4 settings; net 3P travel %.1f cm eased out over %g frames" % (
+        worst, max(abs(v) for v in (d[-1][0] - d[0][0], d[-1][1] - d[0][1])), blend)
 
 
 # MARK: Tool
@@ -743,7 +809,8 @@ def all_tests() -> list:
     out = [("new:Cam:FBMatrixLayout", "new", m_fbmatrix_layout), ("new:Cam:Signs", "new", m_signs),
            ("new:Cam:Translation", "new", m_translation), ("new:Cam:Composition", "new", m_composition),
            ("new:Cam:CharFrame", "new", m_character_frame), ("new:Cam:Unwrap", "new", m_unwrap),
-           ("new:Cam:RoundTrip", "new", m_round_trip), ("new:Cam:RollForward", "new", m_roll_forward)]
+           ("new:Cam:RoundTrip", "new", m_round_trip), ("new:Cam:RollForward", "new", m_roll_forward),
+           ("new:Cam:Rebase", "new", m_rebase)]
     for key in ("F1", "rig"):
         out.append(("%s:CamRig:Build" % key, key, r_build))
     out += [("F1:CamRig:Idempotent", "F1", r_idempotent), ("F1:CamRig:SaveReopen", "F1", r_save_reopen),
