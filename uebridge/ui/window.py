@@ -4,11 +4,13 @@ All MotionBuilder calls happen on the main thread: an export pumps QApplication.
 """
 import os
 import time
-from typing import Dict, List, Optional
+import weakref
+from typing import Dict, List, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from uebridge.ui import model as m
+from uebridge.ui import takeselect
 
 Qt = QtCore.Qt
 USER = Qt.ItemDataRole.UserRole
@@ -16,10 +18,17 @@ CHECKED, UNCHECKED = Qt.CheckState.Checked, Qt.CheckState.Unchecked
 GREEN, RED, DIM, AMBER = "#6fcf6f", "#ff6b6b", "#9a9a9a", "#e0b050"
 SAVE_DELAY_MS = 500
 WATCH_MS = 1000
+TAKE_HANDLER_POLL_MS = 1000  # only while the First person tab is shown: notices a Take Handler opened later
+MIN_W, MIN_H = 220, 160
+GEOMETRY_KEY = "window/geometry"
+FOLLOW_TAKE_KEY = "view/follow_take"
 HELP_1P = ("Key camera_CTRL. Look through Camera_1P. Takes named <name>_1P export their camera as curves; "
            "their 3P take must have the same range.")
-VIEW_TIP = ("Hides the head and the face board and shows the scene the way the player sees it. "
+VIEW_TIP = ("Hides the head and the face board (on) or shows them again (off); the viewer's camera stays. "
             "Preview only: nothing of this is exported.")
+SEE_TIP = "Puts the first-person camera into the viewer's selected pane. The meshes stay as they are."
+FOLLOW_TAKE_TIP = ("While the window is open: opening a take that ends in %s turns the 1P view mesh on, any other take "
+                   "turns it off. A click on the mesh button stays until the next take change.")
 LINK_POLL_MS = 500
 LINK_TIMEOUT_S = 300.0      # s a background import may take before it is stopped
 SEND_TIP = "After the export, the open Unreal editor of this project imports the clips. Nothing runs in Unreal at other times."
@@ -33,14 +42,18 @@ QLabel#groupTitle { font-weight: bold; }
 QLabel#dim { color: %(dim)s; }
 QLabel#message { color: %(red)s; font-size: 11pt; padding: 24px; }
 QLineEdit[invalid="true"] { border: 1px solid %(red)s; }
-QPushButton#primary { min-height: 30px; min-width: 140px; font-weight: bold; }
+QPushButton#primary { min-height: 30px; font-weight: bold; }
 QTreeWidget::item { padding: 1px 0px; }
 """ % {"dim": DIM, "red": RED}
 
 _window = None
+# Tests point this at a temporary ini file so they never touch the user's settings (tests/test_ui.py sets it on import).
+SETTINGS_FILE: Optional[str] = None
 
 
 def _settings() -> QtCore.QSettings:
+    if SETTINGS_FILE:
+        return QtCore.QSettings(SETTINGS_FILE, QtCore.QSettings.Format.IniFormat)
     return QtCore.QSettings("UEBridge", "UEBridge")
 
 
@@ -75,6 +88,29 @@ def _dim_placeholder(edit: QtWidgets.QLineEdit) -> None:
     pal = edit.palette()
     pal.setColor(QtGui.QPalette.ColorRole.PlaceholderText, QtGui.QColor(DIM))
     edit.setPalette(pal)
+
+
+def _scrolling(w: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
+    """w inside a frameless, resizable scroll area: a small window scrolls instead of clipping."""
+    sa = QtWidgets.QScrollArea()
+    sa.setWidget(w)
+    sa.setWidgetResizable(True)
+    sa.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+    return sa
+
+
+def _shrinkable(label: QtWidgets.QLabel) -> QtWidgets.QLabel:
+    """A one-line label (a path) that may be cut instead of forcing the window's width."""
+    label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+    label.setMinimumWidth(1)
+    return label
+
+
+def _dim_label(text: str = "") -> QtWidgets.QLabel:
+    lab = QtWidgets.QLabel(text)
+    lab.setObjectName("dim")
+    lab.setWordWrap(True)
+    return lab
 
 
 def _small_button(text: str, tip: str) -> QtWidgets.QToolButton:
@@ -162,7 +198,7 @@ class GroupHeader(QtWidgets.QWidget):
         self.all_btn.clicked.connect(lambda: win.check_group(key, True))
         self.none_btn.clicked.connect(lambda: win.check_group(key, False))
         self.folder = QtWidgets.QLineEdit()
-        self.folder.setMinimumWidth(180)
+        self.folder.setMinimumWidth(60)
         _dim_placeholder(self.folder)
         self.folder_tip = ("Game folder of this group (%s/...). Takes export to <folder>/<prefix><take>."
                            % (win.model.cfg or {}).get("game_root", "/Game"))
@@ -210,8 +246,11 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.setWindowFlags(Qt.WindowType.Window)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         self.setWindowTitle("UE Bridge")
-        self.setMinimumSize(720, 640)
+        self.setMinimumSize(MIN_W, MIN_H)
         self.resize(960, 760)
+        geo = _settings().value(GEOMETRY_KEY)
+        if isinstance(geo, (QtCore.QByteArray, bytes)) and len(geo):
+            self.restoreGeometry(QtCore.QByteArray(geo))
         self.setStyleSheet(STYLE)
         self.model = model or m.BridgeModel()
         self.group_items: Dict[str, QtWidgets.QTreeWidgetItem] = {}
@@ -225,6 +264,9 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self._game_stale = True
         self.game_entries: List[dict] = []
         self.confirm = self._confirm_dialog  # tests replace it
+        self._th_list = None            # Take Handler's take_list we listen to (re-found when gone or replaced)
+        self._last_take = m.current_take_name()
+        self.cam_dry_seconds = 0.0      # how long the last camera dry run took (tests report it)
         self._build_ui()
         self._save_timer = QtCore.QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -238,6 +280,18 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self._link_timer.setInterval(LINK_POLL_MS)
         self._link_timer.timeout.connect(self.poll_unreal)
         self._link_started = 0.0
+        self._th_timer = QtCore.QTimer(self)
+        self._th_timer.setInterval(TAKE_HANDLER_POLL_MS)
+        self._th_timer.timeout.connect(self._poll_take_handler)
+        # The take-change callback only starts this; the work runs after MotionBuilder's take switch has finished.
+        self._take_timer = QtCore.QTimer(self)
+        self._take_timer.setSingleShot(True)
+        self._take_timer.setInterval(0)
+        self._take_timer.timeout.connect(self.take_changed)
+        self._take_cb = _take_change_callback(self)
+        m.take_change_callbacks(True, self._take_cb)
+        cb = self._take_cb
+        self.destroyed.connect(lambda *_: m.take_change_callbacks(False, cb))
         self.refresh()
 
     # MARK: Build
@@ -256,6 +310,7 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.fps_label = QtWidgets.QLabel()
         for lab in (self.project_label, self.scene_label, self.fps_label):
             lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            _shrinkable(lab)
         top.addWidget(QtWidgets.QLabel("Project:"), 0, 0)
         top.addWidget(self.project_label, 0, 1)
         top.addWidget(QtWidgets.QLabel("Scene:"), 1, 0)
@@ -271,10 +326,11 @@ class BridgeWindow(QtWidgets.QMainWindow):
 
         self.stack = QtWidgets.QStackedWidget()
         self.tabs = QtWidgets.QTabWidget()
-        self.tabs.addTab(self._build_export_tab(), "Export")
-        self.tabs.addTab(self._build_game_tab(), "Game")
-        self.tabs.addTab(self._build_1p_tab(), "First person")
-        self.tabs.addTab(self._build_face_tab(), "Face")
+        self.tabs.addTab(_scrolling(self._build_export_tab()), "Export")
+        self.tabs.addTab(_scrolling(self._build_game_tab()), "Game")
+        self.tabs.addTab(_scrolling(self._build_1p_tab()), "First person")
+        self.tabs.addTab(_scrolling(self._build_face_tab()), "Face")
+        self.tabs.setUsesScrollButtons(True)
         self.tabs.currentChanged.connect(self._tab_changed)
         self.message = QtWidgets.QLabel()
         self.message.setObjectName("message")
@@ -287,6 +343,7 @@ class BridgeWindow(QtWidgets.QMainWindow):
 
         self.status_label = QtWidgets.QLabel()
         self.status_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        _shrinkable(self.status_label)
         self.statusBar().addWidget(self.status_label, 1)
 
     def _build_export_tab(self) -> QtWidgets.QWidget:
@@ -316,8 +373,9 @@ class BridgeWindow(QtWidgets.QMainWindow):
         lay.addWidget(self.tree, 3)
 
         opts = QtWidgets.QGridLayout()
-        opts.addWidget(QtWidgets.QLabel("Default game folder:"), 0, 0)
+        opts.addWidget(QtWidgets.QLabel("Default folder:"), 0, 0)
         self.default_edit = QtWidgets.QLineEdit()
+        self.default_edit.setMinimumWidth(40)
         self.default_tip = "Used by takes before the first group and by groups without a folder of their own"
         self.default_edit.setToolTip(self.default_tip)
         self.default_edit.textEdited.connect(lambda t: self.set_group_folder(m.NO_GROUP, t, from_widget=True))
@@ -325,10 +383,11 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.default_pick = _small_button("...", "Pick a folder that exists below Content")
         self.default_pick.clicked.connect(lambda: self.pick_folder(m.NO_GROUP))
         opts.addWidget(self.default_pick, 0, 2)
-        opts.addWidget(QtWidgets.QLabel("File-name prefix:"), 0, 3)
+        opts.addWidget(QtWidgets.QLabel("Prefix:"), 0, 3)
         self.prefix_edit = QtWidgets.QLineEdit()
         self.prefix_edit.setToolTip("Put in front of every take name to make the asset name (e.g. A_)")
         self.prefix_edit.setMaximumWidth(140)
+        self.prefix_edit.setMinimumWidth(30)
         self.prefix_edit.textEdited.connect(self.set_prefix)
         opts.addWidget(self.prefix_edit, 0, 4)
         opts.setColumnStretch(1, 1)
@@ -345,8 +404,8 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.send_cb.setToolTip(SEND_TIP)
         self.send_cb.setChecked(_setting_bool("export/send_to_unreal", True))
         self.send_cb.clicked.connect(lambda v: _settings().setValue("export/send_to_unreal", bool(v)))
-        self.headless_cb = QtWidgets.QCheckBox("Import in the background when Unreal is closed")
-        self.headless_cb.setToolTip(HEADLESS_TIP)
+        self.headless_cb = QtWidgets.QCheckBox("Import in the background")
+        self.headless_cb.setToolTip("When Unreal is closed. " + HEADLESS_TIP)
         self.headless_cb.setChecked(_setting_bool("export/headless_import", True))
         self.headless_cb.clicked.connect(lambda v: _settings().setValue("export/headless_import", bool(v)))
         self.send_cb.toggled.connect(self.headless_cb.setEnabled)
@@ -355,12 +414,13 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.export_btn.setObjectName("primary")
         self.export_btn.setToolTip("Export every checked take (right-click a take to export only that one)")
         self.export_btn.clicked.connect(lambda: self.export_takes(None))
-        run.addWidget(self.verify_cb)
-        run.addWidget(self.queue_cb)
-        run.addWidget(self.send_cb)
-        run.addWidget(self.headless_cb)
+        checks = QtWidgets.QGridLayout()
+        checks.setContentsMargins(0, 0, 0, 0)
+        for i, cb in enumerate((self.verify_cb, self.queue_cb, self.send_cb, self.headless_cb)):
+            checks.addWidget(cb, i // 2, i % 2)
+        run.addLayout(checks)
         run.addStretch(1)
-        run.addWidget(self.export_btn)
+        run.addWidget(self.export_btn, 0, Qt.AlignmentFlag.AlignBottom)
         lay.addLayout(run)
 
         self.progress = QtWidgets.QProgressBar()
@@ -387,8 +447,7 @@ class BridgeWindow(QtWidgets.QMainWindow):
         w = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(w)
         lay.setContentsMargins(6, 6, 6, 6)
-        self.game_source = QtWidgets.QLabel()
-        self.game_source.setObjectName("dim")
+        self.game_source = _dim_label()
         lay.addWidget(self.game_source)
         self.game_filter = QtWidgets.QLineEdit()
         self.game_filter.setPlaceholderText("Filter (part of the path)")
@@ -432,51 +491,80 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.cam_status = QtWidgets.QLabel()
         self.cam_status.setWordWrap(True)
         lay.addWidget(self.cam_status)
-        self.cam_btn = QtWidgets.QPushButton("Add / update camera control")
+        self.cam_btn = QtWidgets.QPushButton("Add camera control")
         self.cam_btn.clicked.connect(self.ensure_camera)
-        self.twin_btn = QtWidgets.QPushButton("Make 1P twin of the selected takes")
+        self.cam_btn.setMinimumHeight(28)
+        lay.addWidget(self.cam_btn, 0, Qt.AlignmentFlag.AlignLeft)
+
+        def with_note(button: QtWidgets.QPushButton) -> Tuple[QtWidgets.QWidget, QtWidgets.QLabel]:
+            row = QtWidgets.QWidget()
+            h = QtWidgets.QHBoxLayout(row)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(8)
+            button.setMinimumHeight(28)
+            note = _dim_label()
+            h.addWidget(button, 0, Qt.AlignmentFlag.AlignTop)
+            h.addWidget(note, 1)
+            return row, note
+
+        self.twin_btn = QtWidgets.QPushButton("Make 1P twin")
         self.twin_btn.clicked.connect(self.make_twins)
-        for b in (self.cam_btn, self.twin_btn):
+        row, self.twin_targets = with_note(self.twin_btn)
+        lay.addWidget(row)
+
+        view = QtWidgets.QGridLayout()
+        view.setContentsMargins(0, 0, 0, 0)
+        view.setHorizontalSpacing(8)
+        self.see_btn = QtWidgets.QPushButton("See 1P view")
+        self.see_btn.clicked.connect(self.look_through_camera)
+        self.mesh_btn = QtWidgets.QPushButton("1P view mesh")
+        self.mesh_btn.setCheckable(True)
+        self.mesh_btn.clicked.connect(self.set_first_person_view)
+        self.follow_take_cb = QtWidgets.QCheckBox("Follow the take")
+        self.follow_take_cb.setChecked(_setting_bool(FOLLOW_TAKE_KEY, True))
+        self.follow_take_cb.clicked.connect(lambda v: _settings().setValue(FOLLOW_TAKE_KEY, bool(v)))  # user clicks only
+        for b in (self.see_btn, self.mesh_btn):
             b.setMinimumHeight(28)
-            lay.addWidget(b, 0, Qt.AlignmentFlag.AlignLeft)
-        self.fpv_btn = QtWidgets.QPushButton("First-person view")
-        self.fpv_btn.setCheckable(True)
-        self.fpv_btn.setMinimumHeight(28)
-        self.fpv_btn.clicked.connect(self.set_first_person_view)
-        lay.addWidget(self.fpv_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        view.addWidget(self.see_btn, 0, 0)
+        view.addWidget(self.mesh_btn, 0, 1)
+        view.addWidget(self.follow_take_cb, 0, 2)
+        view.setColumnStretch(3, 1)
+        lay.addLayout(view)
         self.fpv_status = QtWidgets.QLabel()
         self.fpv_status.setWordWrap(True)
         lay.addWidget(self.fpv_status)
+
         self.follow_row = QtWidgets.QWidget()
-        row = QtWidgets.QHBoxLayout(self.follow_row)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(6)
-        row.addWidget(QtWidgets.QLabel("Camera from head motion:"))
+        fl = QtWidgets.QVBoxLayout(self.follow_row)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setSpacing(6)
+        fl.addWidget(QtWidgets.QLabel("Camera from head motion:"))
+        grid = QtWidgets.QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
         self.follow_pos = QtWidgets.QSpinBox()
         self.follow_rot = QtWidgets.QSpinBox()
         self.follow_smooth = QtWidgets.QSpinBox()
-        for label, spin, hi, tip in (("position %", self.follow_pos, 200, "How much of the eyes' movement the camera gets"),
-                                     ("rotation %", self.follow_rot, 200, "How much of the head's turn the camera gets"),
-                                     ("smooth (frames)", self.follow_smooth, 31, "Centred average over this many frames")):
+        for i, (label, spin, hi, tip) in enumerate((
+                ("position %", self.follow_pos, 200, "How much of the eyes' movement the camera gets"),
+                ("rotation %", self.follow_rot, 200, "How much of the head's turn the camera gets"),
+                ("smooth (frames)", self.follow_smooth, 31, "Centred average over this many frames"))):
             spin.setRange(0, hi)
             spin.setToolTip(tip)
-            row.addWidget(QtWidgets.QLabel(label))
-            row.addWidget(spin)
-        self.follow_btn = QtWidgets.QPushButton("Bake onto selected 1P takes")
-        self.follow_btn.setMinimumHeight(28)
+            grid.addWidget(QtWidgets.QLabel(label), i, 0)
+            grid.addWidget(spin, i, 1)
+        grid.setColumnStretch(2, 1)
+        fl.addLayout(grid)
+        self.follow_btn = QtWidgets.QPushButton("Bake onto 1P takes")
         self.follow_btn.clicked.connect(self.bake_head_follow)
-        row.addWidget(self.follow_btn)
-        row.addStretch(1)
+        row, self.bake_targets = with_note(self.follow_btn)
+        fl.addWidget(row)
         self._follow_defaults = None
         lay.addWidget(self.follow_row)
         self.fp_result = QtWidgets.QLabel()
         self.fp_result.setWordWrap(True)
         self.fp_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         lay.addWidget(self.fp_result)
-        help_lab = QtWidgets.QLabel(HELP_1P)
-        help_lab.setObjectName("dim")
-        help_lab.setWordWrap(True)
-        lay.addWidget(help_lab)
+        lay.addWidget(_dim_label(HELP_1P))
         lay.addStretch(1)
         return w
 
@@ -535,6 +623,7 @@ class BridgeWindow(QtWidgets.QMainWindow):
         if self.tabs.currentIndex() == 1:
             self.refresh_game()
         self._update_modules()
+        self.take_changed()
 
     def check_scene(self) -> None:
         """Watch timer: reload when the scene's file name or takes changed. Only while visible and idle."""
@@ -653,18 +742,15 @@ class BridgeWindow(QtWidgets.QMainWindow):
         cam, cam_why = m.optional_module("camera", m.CAMERA_ATTRS)
         imp, imp_why = m.optional_module("importer", m.IMPORTER_ATTRS)
         ok = not self.model.error
-        self.cam_btn.setEnabled(bool(cam) and ok)
-        self.cam_btn.setToolTip(cam_why or "Create or update camera_CTRL and Camera_1P from the project's camera numbers")
-        self.twin_btn.setEnabled(bool(imp) and ok)
-        self.twin_btn.setToolTip(imp_why or "Make <take>_1P for every take selected on the Export tab")
+        self._update_camera(cam, cam_why)
         self.importer_why = imp_why
         fol = self.model.follow_config()
         cam_follow = bool(cam) and callable(getattr(cam, "bake_head_follow", None))
+        self._follow_why = ("The project config has no camera.follow block" if not fol else
+                            "" if cam_follow else "Camera control " + (cam_why or "has no bake_head_follow"))
         self.follow_row.setEnabled(bool(fol) and cam_follow and ok)
-        if not fol:
-            self.follow_row.setToolTip("The project config has no camera.follow block")
-        else:
-            self.follow_row.setToolTip("" if cam_follow else "Camera control " + (cam_why or "has no bake_head_follow"))
+        self.follow_row.setToolTip(self._follow_why)
+        if fol:
             # Defaults from the config only when they change, so a refresh keeps the user's numbers.
             key = (fol.get("amount", 1.0), fol.get("rotation_amount", 1.0), fol.get("smooth_frames", 0))
             if key != self._follow_defaults:
@@ -672,20 +758,49 @@ class BridgeWindow(QtWidgets.QMainWindow):
                 self.follow_pos.setValue(int(round(float(key[0]) * 100)))
                 self.follow_rot.setValue(int(round(float(key[1]) * 100)))
                 self.follow_smooth.setValue(int(key[2]))
-        self.cam_status.setText(self.model.camera_status())
+        self.update_targets()
         self._update_view()
         self._update_face()
         self._game_selection_changed()
 
+    def _update_camera(self, cam=None, cam_why: str = "") -> None:
+        """The camera button only when it has something to do: no rig = Add, an outdated rig (dry run) = Update."""
+        if cam is None and not cam_why:
+            cam, cam_why = m.optional_module("camera", m.CAMERA_ATTRS)
+        t0 = time.perf_counter()
+        state, changes = self.model.camera_needs()
+        self.cam_dry_seconds = time.perf_counter() - t0
+        status = self.model.camera_status()
+        if state == "missing":
+            self.cam_btn.setText("Add camera control")
+            tip = "Create camera_CTRL and Camera_1P from the project's camera numbers"
+        elif state == "outdated":
+            self.cam_btn.setText("Update camera control (%d changes)" % len(changes))
+            tip = "The rig is older than the project config or this tool. This would:\n" + "\n".join(changes)
+            status += " (out of date: %d changes)" % len(changes)
+        else:
+            self.cam_btn.setText("Add / update camera control")
+            tip = "Create or update camera_CTRL and Camera_1P" + ("\n(could not check: %s)" % changes[0] if changes else "")
+        self.cam_btn.setVisible(state != "current")
+        self.cam_btn.setEnabled(bool(cam) and not self.model.error)
+        self.cam_btn.setToolTip(cam_why or tip)
+        self.cam_status.setText(status)
+
     def _update_view(self) -> None:
         why = self.model.view_unavailable() if not self.model.error else self.model.error
-        self.fpv_btn.setEnabled(not why)
-        self.fpv_btn.setToolTip(why or VIEW_TIP)
+        self.mesh_btn.setEnabled(not why)
+        self.mesh_btn.setToolTip(why or VIEW_TIP)
+        self.follow_take_cb.setEnabled(not why)
+        suffix = (self.model.cfg or {}).get("pair_suffix", "_1P")
+        self.follow_take_cb.setToolTip(why or FOLLOW_TAKE_TIP % suffix)
+        see_why = self.model.look_through_unavailable()
+        self.see_btn.setEnabled(not see_why)
+        self.see_btn.setToolTip(see_why or SEE_TIP)
         state = self.model.first_person_view_state()
         self.fpv_status.setText(state)
-        blocked = self.fpv_btn.blockSignals(True)
-        self.fpv_btn.setChecked(not why and state.startswith("First-person view: on"))
-        self.fpv_btn.blockSignals(blocked)
+        blocked = self.mesh_btn.blockSignals(True)
+        self.mesh_btn.setChecked(not why and state.startswith("First-person view: on"))
+        self.mesh_btn.blockSignals(blocked)
 
     def _update_face(self) -> None:
         face, face_why = m.optional_module("face", m.FACE_ATTRS)
@@ -920,6 +1035,13 @@ class BridgeWindow(QtWidgets.QMainWindow):
     def _tab_changed(self, index: int) -> None:
         if index == 1 and self._game_stale:
             self.refresh_game()
+        if index == 2:
+            self._sync_take_handler()
+            self.update_targets()
+            if self.isVisible():
+                self._th_timer.start()
+        else:
+            self._th_timer.stop()
 
     def refresh_game(self) -> None:
         entries, source, err = self.model.game_animations()
@@ -1034,13 +1156,14 @@ class BridgeWindow(QtWidgets.QMainWindow):
             return ""
         text = self.model.ensure_camera()
         self.fp_result.setText(text)
-        self.cam_status.setText(self.model.camera_status())
+        self._update_camera()
+        self._update_view()
         return text
 
     def make_twins(self) -> List[str]:
         if not self.twin_btn.isEnabled():
             return []
-        lines = self.model.make_twins(self.selected_takes())
+        lines = self.model.make_twins(self.targets("twin")[1])
         self.fp_result.setText("\n".join(lines))
         self.refresh()
         return lines
@@ -1048,20 +1171,112 @@ class BridgeWindow(QtWidgets.QMainWindow):
     def bake_head_follow(self) -> List[str]:
         if not self.follow_btn.isEnabled() or not self.follow_row.isEnabled():
             return []
-        lines = self.model.bake_head_follow(self.selected_takes(), self.follow_pos.value() / 100.0,
+        lines = self.model.bake_head_follow(self.targets("bake")[1], self.follow_pos.value() / 100.0,
                                             self.follow_rot.value() / 100.0, self.follow_smooth.value())
         self.fp_result.setText("\n".join(lines))
         self.refresh()
         return lines
 
-    def set_first_person_view(self, on: bool) -> List:
-        if not self.fpv_btn.isEnabled():
-            return []
-        lines = self.model.set_first_person_view(on)
+    def _show_fp(self, lines) -> None:
         self.fp_result.setText("\n".join(l.text for l in lines))
         self.fp_result.setStyleSheet("" if all(l.ok for l in lines) else "color: %s;" % AMBER)
+
+    def set_first_person_view(self, on: bool) -> List:
+        """"1P view mesh": hides / shows the head; the viewer's camera stays."""
+        if not self.mesh_btn.isEnabled():
+            return []
+        lines = self.model.set_first_person_view(on)
+        self._show_fp(lines)
         self._update_view()
         return lines
+
+    def look_through_camera(self) -> List:
+        """"See 1P view": the rig's camera into the viewer; the meshes stay."""
+        if not self.see_btn.isEnabled():
+            return []
+        lines = [self.model.look_through_camera()]
+        self._show_fp(lines)
+        return lines
+
+    # MARK: Take selection (Take Handler)
+
+    def _sync_take_handler(self) -> None:
+        """Listen to the open Take Handler's list; re-found when it was closed or opened again."""
+        th = takeselect.take_handler_window()
+        lst = th.take_list if th is not None else None
+        if lst is self._th_list:
+            return
+        old, self._th_list = self._th_list, lst
+        if old is not None:
+            try:
+                old.itemSelectionChanged.disconnect(self.update_targets)
+            except (RuntimeError, TypeError):
+                pass  # already deleted or never connected
+        if lst is not None:
+            lst.itemSelectionChanged.connect(self.update_targets)
+
+    def targets(self, kind: str) -> Tuple[str, List[str]]:
+        """(source, take names) the twin ("twin") or bake ("bake") button works on (model.targets_for)."""
+        try:
+            selected = takeselect.selected_take_names(m.scene_take_names())
+        except Exception:
+            selected = []
+        return self.model.targets_for(kind, selected)
+
+    def update_targets(self) -> None:
+        """The notes next to the twin and bake buttons, and whether those can run."""
+        imp, imp_why = m.optional_module("importer", m.IMPORTER_ATTRS)
+        ok = not self.model.error
+        suffix = (self.model.cfg or {}).get("pair_suffix", "_1P")
+        follow_why = getattr(self, "_follow_why", "")
+        for kind, btn, note in (("twin", self.twin_btn, self.twin_targets), ("bake", self.follow_btn, self.bake_targets)):
+            source, names = self.targets(kind) if ok else ("", [])
+            text = m.face_names_text(names, 6)
+            note.setText("Selected takes: " + text if source == "selected" else
+                         "Current take: " + text if source == "current" else m.NO_TARGET)
+            note.setToolTip(", ".join(names))
+            if kind == "twin":
+                btn.setEnabled(ok and bool(imp) and bool(names))
+                btn.setToolTip(imp_why or "Make <take>%s for each listed take" % suffix)
+            else:
+                btn.setEnabled(ok and not follow_why and bool(names))
+                btn.setToolTip(follow_why or "Bake the camera from the head motion onto each listed first-person take")
+
+    def _poll_take_handler(self) -> None:
+        if not self.isVisible() or self.tabs.currentIndex() != 2:
+            self._th_timer.stop()
+            return
+        self._sync_take_handler()
+        self.update_targets()
+
+    # MARK: Follow the take
+
+    def on_take_event(self, event) -> None:
+        """Scene.OnTakeChange: runs inside MotionBuilder's take switch, so it only schedules take_changed."""
+        if m.is_take_opened(event):
+            self._take_timer.start()
+
+    def take_changed(self) -> None:
+        """A new current take: refresh the target notes; with "Follow the take", match the 1P view mesh to the take."""
+        try:
+            name = m.current_take_name()
+            if name == self._last_take or self._busy:
+                return  # while busy (an export switches takes) the check runs again from refresh()
+            self._last_take = name
+            self.update_targets()
+            self._update_view()
+            if not self.follow_take_cb.isChecked() or not self.mesh_btn.isEnabled() or not self.model.has_view_block():
+                return
+            want = name.endswith((self.model.cfg or {}).get("pair_suffix", "_1P"))
+            state = self.fpv_status.text()
+            if want and state.startswith("First-person view: off"):
+                self.set_first_person_view(True)
+                self.set_status("Follow the take: 1P view mesh on for %s" % name)
+            elif not want and state.startswith("First-person view: on"):
+                self.set_first_person_view(False)
+                self.set_status("Follow the take: 1P view mesh off for %s" % name)
+        except Exception as e:  # never into MotionBuilder
+            self.set_status("Follow the take failed: %s" % e, error=True)
 
     # MARK: Face
 
@@ -1097,6 +1312,16 @@ class BridgeWindow(QtWidgets.QMainWindow):
 
     # MARK: Misc
 
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if (event.type() == QtCore.QEvent.Type.ActivationChange and self.isActiveWindow()
+                and not getattr(self, "_busy", True) and hasattr(self, "_th_timer")):
+            self._sync_take_handler()
+            self.update_targets()
+            self.take_changed()
+            if self.tabs.currentIndex() == 2:
+                self._th_timer.start()
+
     def set_status(self, text: str, error: bool = False) -> None:
         self.status_label.setText(text)
         self.status_label.setStyleSheet("color: %s;" % RED if error else "")
@@ -1108,6 +1333,16 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self._watch.stop()
         self._link_timer.stop()  # a background import keeps running; its outcome is in Unreal's import_log.json
         self._save_timer.stop()
+        self._th_timer.stop()
+        self._take_timer.stop()
+        m.take_change_callbacks(False, self._take_cb)
+        if self._th_list is not None:
+            try:
+                self._th_list.itemSelectionChanged.disconnect(self.update_targets)
+            except (RuntimeError, TypeError):
+                pass
+            self._th_list = None
+        _settings().setValue(GEOMETRY_KEY, self.saveGeometry())
         err = self.model.flush()
         if err:
             self.set_status("Could not save: %s" % err, error=True)
@@ -1115,6 +1350,21 @@ class BridgeWindow(QtWidgets.QMainWindow):
 
 
 # MARK: Entry
+
+def _take_change_callback(win: "BridgeWindow"):
+    """Scene.OnTakeChange callback holding the window weakly; does nothing once the window is gone (closeEvent and the
+    window's destroyed signal remove it). Never raises into MotionBuilder."""
+    ref = weakref.ref(win)
+
+    def cb(_control, event):
+        try:
+            w = ref()
+            if w is not None and _alive(w):
+                w.on_take_event(event)
+        except Exception:
+            pass
+    return cb
+
 
 def _alive(w) -> bool:
     try:

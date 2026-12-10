@@ -17,7 +17,11 @@ from uebridge import project as pj  # noqa: E402
 from uebridge import scenefile as sf  # noqa: E402
 from uebridge.ui import model as m  # noqa: E402
 from uebridge.ui import window as uw  # noqa: E402
+from uebridge.ui import takeselect  # noqa: E402
 from test_batch import copy_take, make_project, open_in_project  # noqa: E402
+
+# CRITICAL: the window reads and writes QSettings (geometry, check boxes); tests use a throwaway ini, never the user's.
+uw.SETTINGS_FILE = os.path.join(os.environ.get("UEB_OUT") or os.environ.get("TEMP", "."), "uebridge_test_settings.ini")
 
 GROUP = "== Attacks =="
 F1_TAKES = ["Idle", "Walk", "Swing", "Old [X]", "HipTurn"]
@@ -446,31 +450,211 @@ def uir_face_tab(ctx):
     return "%s | %s | %s | %s" % (lines[0].text, reset[0].text, sel[0].text, gone[0].text)
 
 
+class TakeHandlerWindow(QtWidgets.QMainWindow):
+    """Stand-in for the owner's Take Handler (the class name and take_list are what takeselect looks for)."""
+
+    def __init__(self, rows):
+        super().__init__()
+        self.take_list = QtWidgets.QListWidget()
+        self.take_list.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.setCentralWidget(self.take_list)
+        for name in rows:
+            it = QtWidgets.QListWidgetItem(name)
+            it.take_name = name
+            it.is_group = name.startswith("==") or name.startswith("--")
+            self.take_list.addItem(it)
+        self.show()
+
+    def select(self, names):
+        for i in range(self.take_list.count()):
+            it = self.take_list.item(i)
+            it.setSelected(it.take_name in names)
+
+    def gone(self):
+        self.hide()
+        self.deleteLater()
+        QtWidgets.QApplication.sendPostedEvents(None, QtCore.QEvent.Type.DeferredDelete.value)
+
+
+def ui_takeselect(ctx):
+    """Take Handler rows -> scene take names: order prefix mapped, group rows / hidden rows / unknown names dropped."""
+    _app()
+    assert takeselect.take_handler_window() is None, "a Take Handler window exists before the test"
+    scene = ["== Attacks ==", "01 - Swing", "Idle", "Walk_1P", "02 - Kick_1P"]
+    assert takeselect.selected_take_names(scene) == [], "no window must give []"
+    th = TakeHandlerWindow(["== Attacks ==", "Swing", "Idle", "Ghost", "Kick_1P", "Walk_1P", "Hidden"])
+    try:
+        assert takeselect.take_handler_window() is th, "fake Take Handler not found"
+        th.take_list.item(6).setHidden(True)
+        th.select(["== Attacks ==", "Swing", "Ghost", "Kick_1P", "Walk_1P", "Hidden"])
+        got = takeselect.selected_take_names(scene + ["Hidden"])
+        assert got == ["01 - Swing", "02 - Kick_1P", "Walk_1P"], got
+        assert takeselect.map_to_scene(["Idle", "Idle", "Swing"], scene) == ["Idle", "01 - Swing"]
+        th.gone()
+        assert takeselect.take_handler_window() is None, "a closed Take Handler is still found"
+        assert takeselect.selected_take_names(scene) == []
+    finally:
+        import shiboken6
+        if shiboken6.isValid(th):
+            th.gone()
+    return "selection %s" % got
+
+
+def ui_targets(ctx):
+    """model.targets_for: the twin / bake takes from a selection, and the current-take fallback."""
+    root = make_project(ctx)
+    open_in_project(ctx, root)
+    copy_take("Walk", "Walk_1P")
+    model = m.BridgeModel()
+    model.reload()
+    assert not model.error, model.error
+    sel = ["Idle", "Walk_1P", "Swing"]
+    assert model.targets_for("twin", sel) == ("selected", ["Idle", "Swing"]), model.targets_for("twin", sel)
+    assert model.targets_for("bake", sel) == ("selected", ["Walk_1P"]), model.targets_for("bake", sel)
+    sysm = FBSystem()
+    sysm.CurrentTake = [t for t in sysm.Scene.Takes if t.Name == "Idle"][0]
+    assert model.targets_for("twin", []) == ("current", ["Idle"]), model.targets_for("twin", [])
+    assert model.targets_for("bake", []) == ("", []), model.targets_for("bake", [])
+    sysm.CurrentTake = [t for t in sysm.Scene.Takes if t.Name == "Walk_1P"][0]
+    assert model.targets_for("twin", []) == ("", []), model.targets_for("twin", [])
+    assert model.targets_for("bake", []) == ("current", ["Walk_1P"]), model.targets_for("bake", [])
+    assert model.targets_for("bake", ["Idle"]) == ("current", ["Walk_1P"]), "no 1P take in the selection: current take"
+    return "twin / bake from selection and current take"
+
+
+def ui_size(ctx):
+    """The window shrinks to about 220 x 160, and its geometry round-trips through QSettings (a temp ini)."""
+    w = _win()
+    ms = w.minimumSize()
+    assert ms.width() <= 260 and ms.height() <= 200, "minimumSize %dx%d" % (ms.width(), ms.height())
+    hint = w.minimumSizeHint()
+    w.resize(240, 180)
+    assert (w.width(), w.height()) == (240, 180), "resized to %dx%d (minimumSizeHint %dx%d)" % (
+        w.width(), w.height(), hint.width(), hint.height())
+    for i in range(w.tabs.count()):
+        assert isinstance(w.tabs.widget(i), QtWidgets.QScrollArea), "tab %d does not scroll" % i
+    w.setGeometry(130, 140, 333, 222)
+    _close(w)
+    st = uw._settings()
+    assert st.fileName().endswith("uebridge_test_settings.ini"), st.fileName()
+    assert st.value(uw.GEOMETRY_KEY) is not None, "geometry not saved"
+    w = _win()
+    g = w.geometry()
+    _close(w)
+    assert (g.width(), g.height()) == (333, 222), "restored %dx%d" % (g.width(), g.height())
+    return "min %dx%d, hint %dx%d, restored %dx%d" % (ms.width(), ms.height(), hint.width(), hint.height(),
+                                                       g.width(), g.height())
+
+
+def _set_take(name):
+    sysm = FBSystem()
+    sysm.CurrentTake = [t for t in sysm.Scene.Takes if t.Name == name][0]
+    for _ in range(3):  # the take-change callback starts a 0 ms timer; take_changed runs from the event loop
+        QtWidgets.QApplication.processEvents()
+
+
+def uir_camera_btn(ctx):
+    """The camera button on the rig copy: Add without a rig, hidden when current, "Update (N changes)" when outdated."""
+    root = make_project(ctx)
+    open_in_project(ctx, root)
+    from uebridge import camera
+    w = _win()
+    try:
+        assert camera.find_rig() is None, "test premise: the rig copy has no camera rig"
+        assert w.cam_btn.text() == "Add camera control" and not w.cam_btn.isHidden(), w.cam_btn.text()
+        w.confirm = lambda text: True
+        assert "Camera control done" in w.ensure_camera()
+        assert w.cam_btn.isHidden() and w.cam_status.text() == "Camera control: present", (
+            w.cam_btn.text(), w.cam_status.text(), w.cam_btn.toolTip())
+        t_current = w.cam_dry_seconds
+        cen = camera.census()
+        w.model.cfg["camera"]["rest_cm"] = dict(w.model.cfg["camera"]["rest_cm"], up=150.0)
+        w._update_camera()
+        assert camera.census() == cen, "the dry run changed the scene"
+        assert not w.cam_btn.isHidden() and w.cam_btn.text().startswith("Update camera control (1 changes)"), w.cam_btn.text()
+        assert "camera_OFFSET_PARENT (rest_cm)" in w.cam_btn.toolTip(), w.cam_btn.toolTip()
+        w.ensure_camera()
+        assert w.cam_btn.isHidden(), w.cam_btn.text()
+    finally:
+        _close(w)
+    return "dry run %.1f ms on an up-to-date rig" % (t_current * 1000)
+
+
 def uir_view(ctx):
-    """The First person tab's view button on the rig copy: on, off, and disabled without a camera.view block."""
+    """First person tab on the rig copy: target notes from a fake Take Handler; "1P view mesh" leaves the viewer's camera,
+    "See 1P view" switches it; "Follow the take" turns the mesh on for a 1P take and off again (Scene.OnTakeChange)."""
     from test_face import _face_project
-    from uebridge import face
+    from uebridge import camera, face
     root = _face_project(ctx)
     open_in_project(ctx, root)
+    copy_take("T-Pose", "Run")
+    copy_take("T-Pose", "Run_1P")
+    _set_take("T-Pose")
     w = _win()
-    hide = w.model.cfg["camera"]["view"]["hide"]
-    before = [bool(face._find_any(n).Show) for n in hide]
-    assert w.fpv_btn.isEnabled() and w.fpv_btn.isCheckable() and not w.fpv_btn.isChecked(), w.fpv_btn.toolTip()
-    assert "nothing of this is exported" in w.fpv_btn.toolTip(), w.fpv_btn.toolTip()
-    assert w.fpv_status.text().startswith("First-person view: off"), w.fpv_status.text()
-    on = w.set_first_person_view(True)
-    assert on and all(l.ok for l in on), [l.text for l in on]
-    assert w.fpv_btn.isChecked() and w.fpv_status.text().startswith("First-person view: on"), w.fpv_status.text()
-    assert not any(face._find_any(n).Show for n in hide), "meshes still shown"
-    off = w.set_first_person_view(False)
-    assert off and all(l.ok for l in off) and not w.fpv_btn.isChecked(), [l.text for l in off]
-    assert [bool(face._find_any(n).Show) for n in hide] == before, "meshes not restored"
-    w.model.cfg["camera"].pop("view")
-    w._update_view()
-    assert not w.fpv_btn.isEnabled() and w.fpv_btn.toolTip() == m.NO_VIEW_BLOCK, w.fpv_btn.toolTip()
-    assert w.set_first_person_view(True) == [], "ran while disabled"
-    _close(w)
-    return "%s | %s" % (on[-2].text, off[-1].text)
+    th = None
+    try:
+        # target notes: fallback, then a Take Handler selection that updates through its signal
+        assert w.twin_targets.text() == "Current take: T-Pose", w.twin_targets.text()
+        assert w.bake_targets.text() == m.NO_TARGET and not w.follow_btn.isEnabled(), w.bake_targets.text()
+        th = TakeHandlerWindow(["Run", "Run_1P", "T-Pose"])
+        w.tabs.setCurrentIndex(2)  # finds Take Handler and listens to its selection
+        th.select(["Run", "Run_1P"])
+        assert w.twin_targets.text() == "Selected takes: Run", w.twin_targets.text()
+        assert w.bake_targets.text() == "Selected takes: Run_1P", w.bake_targets.text()
+        assert w.twin_btn.isEnabled(), w.twin_btn.toolTip()
+        th.select([])
+        assert w.twin_targets.text() == "Current take: T-Pose", w.twin_targets.text()
+        names = ["Run"] + ["X%d" % i for i in range(7)]
+        assert m.face_names_text(names, 6) == "Run, X0, X1, X2, X3, X4 +2"
+
+        # view buttons
+        hide = w.model.cfg["camera"]["view"]["hide"]
+        before = [bool(face._find_any(n).Show) for n in hide]
+        assert not w.see_btn.isEnabled() and "No camera control" in w.see_btn.toolTip(), w.see_btn.toolTip()
+        assert w.mesh_btn.isEnabled() and w.mesh_btn.isCheckable() and not w.mesh_btn.isChecked(), w.mesh_btn.toolTip()
+        w.confirm = lambda text: True
+        w.ensure_camera()
+        assert w.see_btn.isEnabled(), w.see_btn.toolTip()
+        rig_cam = camera.find_rig()["camera"].Name
+        pane0 = FBSystem().Renderer.GetCameraInPane(0).LongName
+        on = w.set_first_person_view(True)
+        assert on and all(l.ok for l in on), [l.text for l in on]
+        assert w.mesh_btn.isChecked() and w.fpv_status.text().startswith("First-person view: on"), w.fpv_status.text()
+        assert not any(face._find_any(n).Show for n in hide), "meshes still shown"
+        assert FBSystem().Renderer.GetCameraInPane(0).LongName == pane0, "the mesh button changed the viewer's camera"
+        off = w.set_first_person_view(False)
+        assert off and all(l.ok for l in off) and not w.mesh_btn.isChecked(), [l.text for l in off]
+        assert [bool(face._find_any(n).Show) for n in hide] == before, "meshes not restored"
+        see = w.look_through_camera()
+        assert see[0].ok and FBSystem().Renderer.GetCameraInPane(0).Name == rig_cam, [l.text for l in see]
+        assert not w.mesh_btn.isChecked(), "See 1P view turned the mesh view on"
+
+        # follow the take (driven by Scene.OnTakeChange -> 0 ms timer -> take_changed)
+        assert w.follow_take_cb.isChecked(), "Follow the take is off by default"
+        _set_take("Run_1P")
+        assert w.mesh_btn.isChecked(), "1P take did not turn the mesh view on: %s" % w.status_label.text()
+        assert w.bake_targets.text() == "Current take: Run_1P", w.bake_targets.text()
+        _set_take("Run")
+        assert not w.mesh_btn.isChecked(), "3P take did not turn the mesh view off: %s" % w.status_label.text()
+        w.set_first_person_view(True)  # a manual click stays until the next take change
+        w.take_changed()
+        assert w.mesh_btn.isChecked(), "manual state overridden without a take change"
+        w.follow_take_cb.setChecked(False)
+        _set_take("T-Pose")
+        assert w.mesh_btn.isChecked(), "followed the take while switched off"
+        w.set_first_person_view(False)
+
+        w.model.cfg["camera"].pop("view")
+        w._update_view()
+        assert not w.mesh_btn.isEnabled() and w.mesh_btn.toolTip() == m.NO_VIEW_BLOCK, w.mesh_btn.toolTip()
+        assert w.set_first_person_view(True) == [], "ran while disabled"
+    finally:
+        if th is not None:
+            th.gone()
+        _close(w)
+    # the callback is gone with the window: a take change must not reach it
+    _set_take("Run_1P")
+    return "%s | %s | %s" % (on[-1].text, off[-1].text, see[0].text)
 
 
 def all_tests() -> list:
@@ -486,4 +670,8 @@ def all_tests() -> list:
         ("real:UIr:twin_follow", "real", uir_twin_follow),
         ("rig:UIr:face_tab", "rig", uir_face_tab),
         ("rig:UIr:view", "rig", uir_view),
+        ("rig:UIr:camera_btn", "rig", uir_camera_btn),
+        ("new:UI8:takeselect", "new", ui_takeselect),
+        ("F1:UI9:targets", "F1", ui_targets),
+        ("new:UI10:size", "new", ui_size),
     ]

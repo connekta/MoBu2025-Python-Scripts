@@ -1,8 +1,10 @@
 """First-person view of the scene (preview only, nothing of it is exported): the head of a body mesh collapses through a
-shape, configured models and the face board are hidden, and the camera rig's camera goes into the viewer.
+shape, configured models and the face board are hidden, and the aim box is shown. Looking through the camera rig's camera
+is a separate call (look_through_camera); the view does not switch the viewer's camera.
 
 Config: the project config's camera.view block: {"hide_head": {"mesh", "joint", "collapse_to", "min_weight", "shape"},
-"hide": [model names]}. Shapes and Show flags are not exported (the exporter saves the joints only).
+"hide": [model names], "aim_box": {"distance_cm", "size_cm", "color", "name"}}. Shapes, Show flags and the aim box are not
+exported (the exporter saves the joints only).
 
 Facts (run-verified, MotionBuilder 2025): FBCluster(model) reads the skin: LinkGetCount / LinkGetModel(i), and after
 ClusterBegin(i) VertexGetCount / VertexGetNumber(k) / VertexGetWeight(k). VertexGetTransform(pos, rot, scale) gives
@@ -189,10 +191,7 @@ def ensure_hide_shape(cfg: dict, character=None) -> List[str]:
 def _holders(cfg: dict, character, ns: str) -> list:
     """Where the remembered Show values may live, preferred first: the camera rig's control, then the head mesh."""
     out = []
-    try:
-        rig = camera.find_rig(character)
-    except BridgeError:
-        rig = None
+    rig = _rig(character)
     if rig is not None and rig.get("ctrl") is not None:
         out.append(rig["ctrl"])
     hh = _hide_head(cfg)
@@ -273,11 +272,111 @@ if _hidden_now not in face.KEEP_HIDDEN:
     face.KEEP_HIDDEN.append(_hidden_now)
 
 
+# MARK: Aim box
+
+DEFAULT_AIM_NAME = "camera_AIM"
+AIM_SIZE_PER_CM = 50.0  # marker Size 100 = 2 cm across for the cube look too (bounding box +-1 cm, run-measured)
+_AIM_LOCKED = ("Lcl Translation", "Lcl Rotation", "Lcl Scaling")
+
+
+def _rig(character):
+    try:
+        return camera.find_rig(character)
+    except BridgeError:  # no character in the scene
+        return None
+
+
+def has_camera_rig(character=None) -> bool:
+    """True when the scene has the camera rig (camera_CTRL). Never raises."""
+    return _rig(character) is not None
+
+
+def _aim_cfg(cfg: dict) -> Optional[dict]:
+    ab = (view_config(cfg) or {}).get("aim_box")
+    return ab if isinstance(ab, dict) else None
+
+
+def _aim_box(character):
+    rig = _rig(character)
+    return rig.get("aim") if rig is not None else None
+
+
+def ensure_aim_box(cfg: dict, character=None) -> List[str]:
+    """Get-or-create of the aim box: a cube marker below the rig's rest node (camera_OFFSET_PARENT), `distance_cm` in front of
+    the camera's REST position, so it follows the character but not camera_CTRL's own animation. Created hidden; not
+    pickable; translation / rotation / scaling locked. One report line; skipped without a camera rig or an aim_box block."""
+    ab = _aim_cfg(cfg)
+    if ab is None:
+        return ["camera.view has no aim_box; no aim box"]
+    rig = _rig(character)
+    if rig is None or rig.get("offset_parent") is None:
+        return ["No camera rig: no aim box"]
+    op = rig["offset_parent"]
+    short = str(ab.get("name") or DEFAULT_AIM_NAME)
+    dist = float(ab.get("distance_cm", 500.0))
+    size = float(ab.get("size_cm", 10.0)) * AIM_SIZE_PER_CM
+    color = [float(c) for c in (ab.get("color") or [1.0, 0.3, 0.1])][:3]
+    # CRITICAL: camera_OFFSET_PARENT is world-aligned in the stance and camera_OFFSET / _NULL / _CTRL rest at local 0, so at
+    # rest the camera looks along the rest node's local +Z (run: local (0, 0, d) = camera position + forward x d).
+    want_t, want_r, want_s = [0.0, 0.0, dist], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]
+    box = rig.get("aim")
+    changed: List[str] = []
+    created = box is None
+    if created:
+        box = FBModelMarker(short)
+        if rig["ns"]:
+            box.LongName = rig["ns"] + short  # unverified: namespaces are not exercised by the tests
+        box.Parent = op
+        box.Show = False
+        tag = box.PropertyCreate(camera.AIM_TAG, FBPropertyType.kFBPT_charptr, "String", False, True, None)
+        if tag is None:
+            raise BridgeError("Could not create property '%s' on %s" % (camera.AIM_TAG, short))
+        tag.Data = "aim box"
+    elif box.Name != short:
+        box.Name = short
+        changed.append("name")
+    if box.Look != FBMarkerLook.kFBMarkerLookCube:
+        box.Look = FBMarkerLook.kFBMarkerLookCube
+        changed.append("look")
+    if abs(float(box.Size) - size) > 1e-6:
+        box.Size = size
+        changed.append("size")
+    if max(abs(a - b) for a, b in zip(list(box.Color), color)) > 1e-6:
+        box.Color = FBColor(*color)
+        changed.append("color")
+    if box.Pickable:
+        box.Pickable = False
+        changed.append("pickable")
+    if camera.ensure_visible(box):  # same reason as camera_CTRL: the rig's top null is not visible
+        changed.append("visibility")
+    locks = [box.PropertyList.Find(n) for n in _AIM_LOCKED]
+    place = [(box.Translation, want_t), (box.Rotation, want_r), (box.Scaling, want_s)]
+    if any(max(abs(a - b) for a, b in zip(list(prop), want)) > 1e-6 for prop, want in place):
+        for p in locks:
+            p.SetLocked(False)
+        box.SetVector(FBVector3d(*want_t), FBModelTransformationType.kModelTranslation, False)
+        box.SetVector(FBVector3d(*want_r), FBModelTransformationType.kModelRotation, False)
+        box.SetVector(FBVector3d(*want_s), FBModelTransformationType.kModelScaling, False)
+        changed.append("placement")
+    for p in locks:
+        if not p.IsLocked():
+            p.SetLocked(True)
+            if not created and "locks" not in changed:
+                changed.append("locks")
+    FBSystem().Scene.Evaluate()
+    if created:
+        return ["Aim box %s created (hidden): %g cm in front of the camera's rest position" % (box.Name, dist)]
+    if changed:
+        return ["Aim box %s updated (%s)" % (box.Name, ", ".join(changed))]
+    return ["Aim box %s unchanged" % box.Name]
+
+
 # MARK: Switch
 
 def set_first_person_view(cfg: dict, on: bool, character=None) -> List[str]:
-    """ON: head shape built and at 100, configured models and the face board hidden (their Show remembered), the camera
-    rig's camera in the viewer. OFF: shape 0, every remembered Show restored, memory cleared; the viewer is left alone."""
+    """ON: head shape built and at 100, configured models and the face board hidden (their Show remembered), the aim box
+    ensured and shown. OFF: shape 0, every remembered Show restored, memory cleared, the aim box hidden. The viewer's camera
+    is never touched (look_through_camera does that)."""
     _view(cfg)
     ns = face._ns(character)
     lines: List[str] = []
@@ -313,9 +412,15 @@ def set_first_person_view(cfg: dict, on: bool, character=None) -> List[str]:
                 m.Show = False
                 hidden += 1
         _write_state(holder, state)
+        lines += ensure_aim_box(cfg, character)
+        box = _aim_box(character)
+        if box is not None:
+            box.Show = True
         lines.append("First-person view on: %d models hidden, %d remembered (on %s)" % (hidden, len(shows), holder.Name))
-        lines.append(_viewer_camera(character))
     else:
+        box = _aim_box(character)
+        if box is not None:
+            box.Show = False
         if model is not None:
             p = model.PropertyList.Find(_shape_name(hh))
             if p is not None:
@@ -341,11 +446,9 @@ def set_first_person_view(cfg: dict, on: bool, character=None) -> List[str]:
     return lines
 
 
-def _viewer_camera(character) -> str:
-    try:
-        rig = camera.find_rig(character)
-    except BridgeError:
-        rig = None
+def look_through_camera(character=None) -> str:
+    """Puts the camera rig's camera into the viewer's selected pane. One report line; no camera rig = a plain line."""
+    rig = _rig(character)
     if rig is None or rig.get("camera") is None:
         return "No camera rig: the viewer keeps its camera"
     try:

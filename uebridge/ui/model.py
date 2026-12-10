@@ -22,7 +22,7 @@ from uebridge.export import scene_fps
 from uebridge.takes import is_header, mirror_group_label, parse_takes
 
 boot()
-from pyfbsdk import FBApplication, FBSystem  # noqa: E402
+from pyfbsdk import FBApplication, FBSystem, FBTakeChangeType  # noqa: E402
 
 NO_GROUP = ""
 NO_GROUP_LABEL = "(no group)"
@@ -33,6 +33,7 @@ FACE_ATTRS = ("find_face_rig", "ensure_face_rig", "remove_face_rig", "shapes_sta
 NO_FACE_BLOCK = "This project has no face block"
 VIEW_ATTRS = ("set_first_person_view", "first_person_view_state")
 NO_VIEW_BLOCK = "This project has no camera.view block"
+NO_TARGET = "No take to work on (select takes in Take Handler)"
 
 
 # MARK: Helpers
@@ -72,6 +73,31 @@ def local_time(utc: Optional[str], fmt: str = "%Y-%m-%d %H:%M") -> str:
 
 def scene_take_names() -> List[str]:
     return [t.Name for t in FBSystem().Scene.Takes if not t.Name.startswith(sc.TEMP_TAKE_PREFIX)]
+
+
+def current_take_name() -> str:
+    try:
+        t = FBSystem().CurrentTake
+        return t.Name if t is not None else ""
+    except Exception:
+        return ""
+
+
+def take_change_callbacks(add: bool, callback) -> None:
+    """Adds / removes a FBSystem().Scene.OnTakeChange callback(control, event). Run-verified headless: it fires at once
+    (inside MotionBuilder's take switch) on `CurrentTake = take` and survives FileOpen. Never raises."""
+    try:
+        ev = FBSystem().Scene.OnTakeChange
+        (ev.Add if add else ev.Remove)(callback)
+    except Exception:
+        pass
+
+
+def is_take_opened(event) -> bool:
+    try:
+        return event.Type == FBTakeChangeType.kFBTakeChangeOpened
+    except Exception:
+        return False
 
 
 def scene_signature() -> tuple:
@@ -586,8 +612,27 @@ class BridgeModel:
             return "Camera control: could not check: %s" % e
         if rig is None:
             return "Camera control: missing (no camera_CTRL in the scene)"
-        missing = [k for k, v in rig.items() if v is None and k not in ("character", "ns")]
+        missing = [k for k, v in rig.items() if v is None and k not in ("character", "ns", "aim")]  # aim box: optional
         return "Camera control: present" + (" (missing parts: %s)" % ", ".join(missing) if missing else "")
+
+    def camera_needs(self) -> Tuple[str, List[str]]:
+        """("missing" | "outdated" | "current" | "unknown", changes): what "Add / update camera control" would do, from
+        ensure_camera_rig's dry run (no scene change). changes: the created / updated parts ("unknown": the reason)."""
+        mod, why = optional_module("camera", CAMERA_ATTRS)
+        if mod is None or self.error or not self.cfg:
+            return "unknown", [why or self.error or "no project"]
+        try:
+            if mod.find_rig() is None:
+                return "missing", []
+            rep = mod.ensure_camera_rig(self.cfg.get("camera") or {}, dry_run=True)
+        except TypeError:
+            return "unknown", ["camera module has no dry run"]
+        except BridgeError as e:
+            return "unknown", [str(e)]
+        except Exception as e:
+            return "unknown", ["could not check: %s" % e]
+        changes = ["create " + x for x in rep.get("created") or []] + ["update " + x for x in rep.get("updated") or []]
+        return ("outdated" if changes else "current"), changes
 
     def ensure_camera(self) -> str:
         mod, why = optional_module("camera", CAMERA_ATTRS)
@@ -613,7 +658,7 @@ class BridgeModel:
         if mod is None:
             return ["1P twin " + why]
         if not takes:
-            return ["Select takes on the Export tab first"]
+            return [NO_TARGET]
         lines = []
         follow = bool((self.follow_config() or {}).get("on_twin"))
         for t in takes:
@@ -632,6 +677,24 @@ class BridgeModel:
             lines.append(line)
         self.reload()
         return lines
+
+    def targets_for(self, kind: str, selected: Optional[List[str]]) -> Tuple[str, List[str]]:
+        """Takes the First person tab works on: (source, names), source "selected" | "current" | "".
+        kind "twin": the selection without first-person takes; "bake": the selection's first-person takes. When that
+        leaves nothing, the current take if it fits. selected: scene take names chosen in Take Handler (ui.takeselect)."""
+        if not self.cfg:
+            return "", []
+        suffix = self.cfg.get("pair_suffix") or "_1P"
+        want_1p = kind == "bake"
+        fits = lambda n: bool(n) and not is_header(n) and n.endswith(suffix) == want_1p  # noqa: E731
+        names = [n for n in (selected or []) if fits(n)]
+        if names:
+            return "selected", names
+        try:
+            cur = FBSystem().CurrentTake.Name
+        except Exception:
+            cur = ""
+        return ("current", [cur]) if fits(cur) else ("", [])
 
     def follow_config(self) -> Optional[dict]:
         """The project's camera.follow block, or None."""
@@ -665,7 +728,7 @@ class BridgeModel:
         if not self.cfg:
             return ["No project: %s" % self.error]
         if not takes:
-            return ["Select takes on the Export tab first"]
+            return [NO_TARGET]
         lines = []
         for t in takes:
             row = self.rows.get(t)
@@ -806,6 +869,26 @@ class BridgeModel:
         except Exception:
             return [ResultLine("", False, "First-person view failed: " + traceback.format_exc())]
         return [ResultLine("", not l.startswith("WARNING"), l) for l in lines]
+
+    def look_through_unavailable(self) -> Optional[str]:
+        """Why "See 1P view" cannot run, or None."""
+        if not self.cfg:
+            return "No project: %s" % self.error
+        mod, why = optional_module("view", ("look_through_camera", "has_camera_rig"))
+        if mod is None:
+            return "First-person view " + why
+        return None if mod.has_camera_rig() else "No camera control in this scene (add it above)"
+
+    def look_through_camera(self) -> ResultLine:
+        why = self.look_through_unavailable()
+        if why:
+            return ResultLine("", False, why)
+        mod, _ = optional_module("view", ("look_through_camera",))
+        try:
+            text = mod.look_through_camera()
+        except Exception as e:
+            return ResultLine("", False, "Viewer not switched: %s" % e)
+        return ResultLine("", text.startswith("Viewer: ") and "could not" not in text, text)
 
 
 def game_folder_to_dir(cfg: dict, folder: str) -> str:

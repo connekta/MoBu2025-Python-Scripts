@@ -300,12 +300,14 @@ def smooth(values: Sequence[float], width: int) -> List[float]:
 
 def follow_curves(root_globals: Sequence[Sequence[float]], eye_globals: Sequence[Sequence[Sequence[float]]],
                   head_globals: Sequence[Sequence[float]], root_rest_rot, family: str, amount: float = 1.0,
-                  rotation_amount: float = 1.0, smooth_frames: int = 0) -> Dict[str, List[float]]:
+                  rotation_amount: float = 1.0, smooth_frames: int = 0, position_axes: Optional[Sequence[str]] = None,
+                  roll: bool = True) -> Dict[str, List[float]]:
     """The head's motion since the first frame as camera curves. Per frame fb lists of the root, of each position joint
     (eye_globals[joint][frame]; their translations are averaged) and of the rotation joint. Position = amount x the eye
     midpoint's move in the character frame (game axes); rotation = the head's turn in the character frame since the first
     frame, its angle x rotation_amount. With 1 / 1 / 0 this equals to_curves of a control on the eye midpoint turning with
-    the head, minus its first-frame position."""
+    the head, minus its first-frame position. position_axes (subset of "x", "y", "z", game axes; None = all) and roll=False
+    write 0 into the channels they leave out, on every frame, after scaling and smoothing."""
     n = len(root_globals)
     if len(head_globals) != n or any(len(e) != n for e in eye_globals) or not eye_globals:
         raise ValueError("follow_curves: frame counts differ (root %d, head %d, eyes %s)"
@@ -327,6 +329,17 @@ def follow_curves(root_globals: Sequence[Sequence[float]], eye_globals: Sequence
     cols[4] = unwrap_degrees(cols[4])
     cols[5] = unwrap_degrees(cols[5])
     cols = [smooth(c, smooth_frames) for c in cols]
+    keep = set(CHANNELS[:3] if position_axes is None else [str(a).lower() for a in position_axes])
+    bad = keep - set(CHANNELS[:3])
+    if bad:
+        raise ValueError("follow position_axes: %s are not x / y / z" % sorted(bad))
+    for k in range(3):
+        if CHANNELS[k] not in keep:
+            cols[k] = [0.0] * n
+    if not roll:
+        # Zeroing roll keeps the look direction exactly: an Unreal rotator's forward vector (row 0 of rotator_to_matrix:
+        # cos p cos y, cos p sin y, sin p) does not depend on roll (tests/test_camera.py new:Cam:RollForward).
+        cols[5] = [0.0] * n
     return {name: col for name, col in zip(curve_names(family), cols)}
 
 

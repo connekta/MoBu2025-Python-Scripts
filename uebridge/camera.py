@@ -3,7 +3,8 @@ the game's camera curves (and back). Maths in camera_math; the curve contract is
 
 Rig: Controlify_CTRLs_parent > <top joint>_CTRL_parent (follows the top joint, locked Parent-Child constraint)
      > camera_OFFSET_PARENT (at the rest eye, world-aligned in the stance) > camera_OFFSET > camera_NULL > camera_CTRL
-     > Camera_1P; character extension "Camera" holds camera_CTRL.
+     > Camera_1P; character extension "Camera" holds camera_CTRL. view.ensure_aim_box may add a marker (AIM_TAG) below
+     camera_OFFSET_PARENT; find_rig reports it as "aim", remove_camera_rig deletes it.
 """
 import hashlib
 from typing import Dict, List, Optional
@@ -28,6 +29,7 @@ ZERO_EPS = 1e-6
 # CRITICAL: a MotionBuilder camera looks along its local +X. Local rotation (0, -90, 0) under the control makes it look along
 # the control's +Z (character forward) with +Y up (run-verified, probe p13).
 CAMERA_LOCAL_ROT = (0.0, -90.0, 0.0)
+AIM_TAG = "uebridge_aim_box"  # string property marking view.ensure_aim_box's marker (a child of camera_OFFSET_PARENT)
 
 
 # MARK: Lookup
@@ -81,13 +83,24 @@ def _names(root) -> dict:
     return d
 
 
+def find_aim_box(offset_parent):
+    """The child of camera_OFFSET_PARENT that carries AIM_TAG (view.ensure_aim_box makes it; its name is configurable)."""
+    if offset_parent is None:
+        return None
+    for c in offset_parent.Children:
+        if c.PropertyList.Find(AIM_TAG) is not None:
+            return c
+    return None
+
+
 def _parts(root, character=None) -> dict:
     n = _names(root)
+    op = _find_model(n["offset_parent"])
     return {"root": root, "character": character, "ns": n["ns"], "top": _find_model(n["top"]),
             "follower": _find_model(n["follower"]), "constraint": _find_constraint(n["constraint"]),
-            "offset_parent": _find_model(n["offset_parent"]), "offset": _find_model(n["offset"]),
+            "offset_parent": op, "offset": _find_model(n["offset"]),
             "null": _find_model(n["null"]), "ctrl": _find_model(n["ctrl"]), "camera": _find_model(n["camera"], FBCamera),
-            "extension": _find_extension(character)}
+            "aim": find_aim_box(op), "extension": _find_extension(character)}
 
 
 def find_rig(character=None) -> Optional[dict]:
@@ -141,15 +154,57 @@ def _close(a, b, tol_t=1e-3, tol_r=1e-5) -> bool:
 
 # MARK: Build
 
+_SAFE_AREA = {"square": "kFBSafeAreaSquare", "round": "kFBSafeAreaRound"}
+
+
 def _camera_settings(cam_cfg: dict) -> list:
     aspect = cam_cfg.get("aspect", [16, 9])
-    return [("ApertureMode", FBCameraApertureMode.kFBApertureHorizontal),
-            ("FieldOfView", float(cam_cfg.get("fov_horizontal_deg", 90.0))),
-            ("FrameSizeMode", FBCameraFrameSizeMode.kFBFrameSizeFixedRatio),
-            ("ResolutionWidth", float(aspect[0]) / float(aspect[1])),
-            ("ResolutionHeight", 1.0),
-            ("NearPlaneDistance", float(cam_cfg.get("near_plane_cm", 1.0))),
-            ("FarPlaneDistance", FAR_PLANE_CM)]
+    out = [("ApertureMode", FBCameraApertureMode.kFBApertureHorizontal),
+           ("FieldOfView", float(cam_cfg.get("fov_horizontal_deg", 90.0))),
+           ("FrameSizeMode", FBCameraFrameSizeMode.kFBFrameSizeFixedRatio),
+           ("ResolutionWidth", float(aspect[0]) / float(aspect[1])),
+           ("ResolutionHeight", 1.0),
+           ("NearPlaneDistance", float(cam_cfg.get("near_plane_cm", 1.0))),
+           ("FarPlaneDistance", FAR_PLANE_CM),
+           ("Pickable", False)]  # clicks in the viewer reach camera_CTRL, not the camera hanging on it
+    # Missing keys leave the camera's own values alone (the animator may have set them by hand).
+    if "show_center" in cam_cfg:
+        out.append(("ViewOpticalCenter", bool(cam_cfg["show_center"])))
+    if "safe_area" in cam_cfg:
+        sa = cam_cfg["safe_area"]
+        if sa is None:
+            out.append(("ViewDisplaySafeArea", False))
+        elif str(sa).lower() in _SAFE_AREA:
+            out.append(("SafeAreaMode", getattr(FBCameraSafeAreaMode, _SAFE_AREA[str(sa).lower()])))
+            out.append(("ViewDisplaySafeArea", True))
+        else:
+            raise BridgeError("camera.safe_area must be \"square\", \"round\" or null, not %r" % (sa,))
+    return out
+
+
+# CRITICAL: the rig hangs under Controlify_CTRLs_parent, whose "Visibility" is False (the animator's control setup); a model
+# that inherits visibility is then invisible. The setup's own controls turn inheritance off; camera_CTRL must too (run).
+VISIBLE_PROPS = (("Visibility Inheritance", False), ("Visibility", True))
+
+
+def needs_visible(m) -> bool:
+    """True when ensure_visible would change something (read only)."""
+    for name, val in VISIBLE_PROPS:
+        p = m.PropertyList.Find(name)
+        if p is not None and bool(p.Data) != val:
+            return True
+    return False
+
+
+def ensure_visible(m) -> bool:
+    """Sets VISIBLE_PROPS on m; True when something changed."""
+    changed = False
+    for name, val in VISIBLE_PROPS:
+        p = m.PropertyList.Find(name)
+        if p is not None and bool(p.Data) != val:
+            p.Data = val
+            changed = True
+    return changed
 
 
 def _same(a, b) -> bool:
@@ -204,96 +259,119 @@ def _camera_misplaced(cam, ctrl, tol_cm: float = 1e-3) -> bool:
     return max(abs(x - y) for x, y in zip(list(cam.Rotation), CAMERA_LOCAL_ROT)) > 1e-3
 
 
+def _camera_misplaced_now(cam, ctrl, tol_cm: float = 1e-3) -> bool:
+    """_camera_misplaced without moving time (read only, for the dry run): globals of the last evaluation."""
+    a, b = cm.trans_of(_global(cam)), cm.trans_of(_global(ctrl))
+    if max(abs(x - y) for x, y in zip(a, b)) > tol_cm:
+        return True
+    return max(abs(x - y) for x, y in zip(list(cam.Rotation), CAMERA_LOCAL_ROT)) > 1e-3
+
+
 def property_names(cam_cfg: dict) -> List[str]:
     return list(cam_cfg.get("gates", [])) + list(cam_cfg.get("extra", []))
 
 
-def ensure_camera_rig(cam_cfg: dict, character=None) -> Dict[str, list]:
+def ensure_camera_rig(cam_cfg: dict, character=None, dry_run: bool = False) -> Dict[str, list]:
     """Idempotent get-or-create of the rig. Changes no existing object except rig parts whose values differ from cam_cfg.
-    Returns {"created": [...], "updated": [...], "unchanged": [...]} (names; properties as "camera_CTRL.<prop>")."""
+    Returns {"created": [...], "updated": [...], "unchanged": [...]} (names; properties as "camera_CTRL.<prop>").
+    dry_run: changes nothing in the scene and returns what a real call WOULD create / update (the UI's "needs an update")."""
     ch = _character(character)
     root = _top_joint(ch)
     n = _names(root)
     scene = FBSystem().Scene
     rep: Dict[str, list] = {"created": [], "updated": [], "unchanged": []}
-    scene.Evaluate()
+    real = not dry_run
+    scene.Evaluate()  # an evaluation is not a scene change; the dry run reads the same globals as the real call
 
     def note(kind, name):
         rep[kind].append(name)
 
     top = _find_model(n["top"])
     if top is None:
-        top = _new_model(FBModelNull, n["top"], None)
+        if real:
+            top = _new_model(FBModelNull, n["top"], None)
         note("created", n["top"])
     else:
         note("unchanged", n["top"])
 
     follower = _find_model(n["follower"])
     if follower is None:
-        follower = _new_model(FBModelNull, n["follower"], top, 10.0)
-        _set_global(follower, _global(root))
-        scene.Evaluate()
+        if real:
+            follower = _new_model(FBModelNull, n["follower"], top, 10.0)
+            _set_global(follower, _global(root))
+            scene.Evaluate()
         note("created", n["follower"])
     else:
         note("unchanged", n["follower"])
 
     con = _find_constraint(n["constraint"])
     if con is None:
-        con = FBConstraintManager().TypeCreateConstraint("Parent/Child")
-        if con is None:
-            raise BridgeError("Could not create a Parent/Child constraint")
-        con.Name = n["constraint"]
-        con.ReferenceAdd(0, follower)
-        con.ReferenceAdd(1, root)
-        con.Snap()
-        con.Active = True
-        con.Lock = True
+        if real:
+            con = FBConstraintManager().TypeCreateConstraint("Parent/Child")
+            if con is None:
+                raise BridgeError("Could not create a Parent/Child constraint")
+            con.Name = n["constraint"]
+            con.ReferenceAdd(0, follower)
+            con.ReferenceAdd(1, root)
+            con.Snap()
+            con.Active = True
+            con.Lock = True
         note("created", n["constraint"])
     elif not (con.Active and con.Lock):
-        con.Active = True
-        con.Lock = True
+        if real:
+            con.Active = True
+            con.Lock = True
         note("updated", n["constraint"])
     else:
         note("unchanged", n["constraint"])
-    scene.Evaluate()
+    if real:
+        scene.Evaluate()
 
     parent = follower
     for i, (key, _, size) in enumerate(CHAIN):
         m = _find_model(n[key])
         if m is None:
-            m = _new_model(FBModelNull, n[key], parent, size)
-            if i == 0:
-                _set_global(m, _eye_target(root, cam_cfg))
-            else:
-                _zero_local(m)
+            if real:
+                m = _new_model(FBModelNull, n[key], parent, size)
+                if i == 0:
+                    _set_global(m, _eye_target(root, cam_cfg))
+                else:
+                    _zero_local(m)
             note("created", n[key])
         elif i == 0 and not _close(_global(m), _eye_target(root, cam_cfg)):
-            _set_global(m, _eye_target(root, cam_cfg))
+            if real:
+                _set_global(m, _eye_target(root, cam_cfg))
             note("updated", n[key] + " (rest_cm)")
         else:
             note("unchanged", n[key])
-        scene.Evaluate()
+        if real:
+            scene.Evaluate()
         parent = m
 
     ctrl = _find_model(n["ctrl"])
     if ctrl is None:
-        ctrl = _new_model(FBModelMarker, n["ctrl"], parent, CTRL_SIZE)
-        _zero_local(ctrl)
-        ctrl.Look = FBMarkerLook.kFBMarkerLookCube
-        ctrl.Color = FBColor(*CTRL_COLOR)
+        if real:
+            ctrl = _new_model(FBModelMarker, n["ctrl"], parent, CTRL_SIZE)
+            _zero_local(ctrl)
+            ctrl.Look = FBMarkerLook.kFBMarkerLookCube
+            ctrl.Color = FBColor(*CTRL_COLOR)
+            ensure_visible(ctrl)
         note("created", n["ctrl"])
+    elif (ensure_visible(ctrl) if real else needs_visible(ctrl)):
+        note("updated", n["ctrl"] + " (visibility)")
     else:
         note("unchanged", n["ctrl"])
 
     for pname in property_names(cam_cfg):
         label = n["ctrl"] + "." + pname
-        p = ctrl.PropertyList.Find(pname)
+        p = ctrl.PropertyList.Find(pname) if ctrl is not None else None
         if p is None:
-            p = ctrl.PropertyCreate(pname, FBPropertyType.kFBPT_double, "Number", True, True, None)
-            if p is None:
-                raise BridgeError("Could not create property '%s' on %s" % (pname, n["ctrl"]))
-            p.Data = 0.0
-            p.SetAnimated(True)
+            if real:
+                p = ctrl.PropertyCreate(pname, FBPropertyType.kFBPT_double, "Number", True, True, None)
+                if p is None:
+                    raise BridgeError("Could not create property '%s' on %s" % (pname, n["ctrl"]))
+                p.Data = 0.0
+                p.SetAnimated(True)
             note("created", label)
         else:
             # CRITICAL: FileSave does not keep the animated flag of a user property without keys (run-observed), so an
@@ -302,36 +380,44 @@ def ensure_camera_rig(cam_cfg: dict, character=None) -> Dict[str, list]:
 
     cam = _find_model(n["camera"], FBCamera)
     if cam is None:
-        cam = _new_model(FBCamera, n["camera"], ctrl)
-        scene.Evaluate()
-        _place_camera(cam)
-        for attr, val in _camera_settings(cam_cfg):
-            setattr(cam, attr, val)
+        if real:
+            cam = _new_model(FBCamera, n["camera"], ctrl)
+            scene.Evaluate()
+            _place_camera(cam)
+            for attr, val in _camera_settings(cam_cfg):
+                setattr(cam, attr, val)
         note("created", n["camera"])
     else:
         changed = [attr for attr, val in _camera_settings(cam_cfg) if not _same(getattr(cam, attr), val)]
-        for attr, val in _camera_settings(cam_cfg):
-            if attr in changed:
-                setattr(cam, attr, val)
-        if _camera_misplaced(cam, ctrl):
-            _place_camera(cam)
+        if real:
+            for attr, val in _camera_settings(cam_cfg):
+                if attr in changed:
+                    setattr(cam, attr, val)
+            if _camera_misplaced(cam, ctrl):
+                _place_camera(cam)
+                changed.append("placement")
+        elif ctrl is not None and _camera_misplaced_now(cam, ctrl):
             changed.append("placement")
         note("updated" if changed else "unchanged", n["camera"] + (" (%s)" % ", ".join(changed) if changed else ""))
 
     ext = _find_extension(ch)
     if ext is None:
-        ext = FBCharacterExtension(EXTENSION)
-        ch.AddCharacterExtension(ext)
-        ext.Label = EXTENSION
-        ext.ConnectSrc(ctrl)
-        ext.UpdateStancePose()
+        if real:
+            ext = FBCharacterExtension(EXTENSION)
+            ch.AddCharacterExtension(ext)
+            ext.Label = EXTENSION
+            ext.ConnectSrc(ctrl)
+            ext.UpdateStancePose()
         note("created", "extension:" + EXTENSION)
-    elif not any(ext.GetSubObject(i).LongName == ctrl.LongName for i in range(ext.GetSubObjectCount())):
-        ext.ConnectSrc(ctrl)
-        ext.UpdateStancePose()
+    elif ctrl is None or not any(ext.GetSubObject(i).LongName == ctrl.LongName for i in range(ext.GetSubObjectCount())):
+        if real:
+            ext.ConnectSrc(ctrl)
+            ext.UpdateStancePose()
         note("updated", "extension:" + EXTENSION)
     else:
         note("unchanged", "extension:" + EXTENSION)
+    if not real:
+        return rep
     scene.Evaluate()
     if _camera_misplaced(cam, ctrl):
         _place_camera(cam)
@@ -359,7 +445,7 @@ def remove_camera_rig(character=None) -> List[str]:
                 s.FBDelete()
         ext.FBDelete()
         removed.append("extension:" + EXTENSION)
-    for key in ("camera", "ctrl", "null", "offset", "offset_parent"):
+    for key in ("aim", "camera", "ctrl", "null", "offset", "offset_parent"):
         m = p[key]
         if m is not None:
             removed.append(m.LongName)
@@ -539,8 +625,13 @@ def head_follow_curves(take_name: str, family: str, cam_cfg: dict, start=None, s
         s = s if start is None else int(start)
         e = e if stop is None else int(stop)
         g = sc.sample_globals([root, head] + eyes, list(range(s, e + 1)))
-    return cm.follow_curves(g[root.LongName], [g[j.LongName] for j in eyes], g[head.LongName],
-                            root_rest_rotation(root), family, amount, rotation_amount, smooth_frames)
+    axes = fol.get("position_axes")
+    try:
+        return cm.follow_curves(g[root.LongName], [g[j.LongName] for j in eyes], g[head.LongName],
+                                root_rest_rotation(root), family, amount, rotation_amount, smooth_frames,
+                                None if axes is None else list(axes), bool(fol.get("roll", True)))
+    except ValueError as e:
+        raise BridgeError("camera.follow: %s" % e)
 
 
 def bake_head_follow(take_name: str, family: str, cam_cfg: dict, character=None, start=None, stop=None, amount=None,
@@ -558,8 +649,13 @@ def bake_head_follow(take_name: str, family: str, cam_cfg: dict, character=None,
     curves = head_follow_curves(take_name, family, cam_cfg, s, stop, amount, rotation_amount, smooth_frames, character)
     n = apply_curves(take_name, curves, family, cam_cfg, s, character)
     sm = ("smoothed over %d frames" % smooth_frames) if smooth_frames > 1 else "not smoothed"
-    return "camera follows the head: position %g %%, rotation %g %%, %s, %d frames" % (
-        round(amount * 100.0, 1), round(rotation_amount * 100.0, 1), sm, n)
+    axes = fol.get("position_axes")
+    off = [a for a in ("x", "y", "z") if axes is not None and a not in [str(v).lower() for v in axes]]
+    if not fol.get("roll", True):
+        off.append("roll")
+    zeroed = (", %s kept at 0" % " / ".join(off)) if off else ""
+    return "camera follows the head: position %g %%, rotation %g %%, %s%s, %d frames" % (
+        round(amount * 100.0, 1), round(rotation_amount * 100.0, 1), sm, zeroed, n)
 
 
 # MARK: Census (for the rig tool and tests)
@@ -641,5 +737,5 @@ def rig_long_names(character=None) -> List[str]:
     p = find_rig(character)
     if p is None:
         return []
-    return [p[k].LongName for k in ("top", "follower", "constraint", "offset_parent", "offset", "null", "ctrl", "camera")
-            if p[k] is not None]
+    return [p[k].LongName for k in ("top", "follower", "constraint", "offset_parent", "offset", "null", "ctrl", "camera",
+                                    "aim") if p[k] is not None]

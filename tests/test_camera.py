@@ -378,6 +378,54 @@ def r_fov_update(ctx):
     return "updated: %s; %s" % (rep["updated"], rep2["updated"])
 
 
+def r_visible(ctx):
+    """camera_CTRL visible under the hidden top null, Camera_1P not pickable, the camera's view options; idempotent."""
+    cfg = dict(CFG, show_center=True, safe_area="square")
+    rep = camera.ensure_camera_rig(cfg)
+    p = camera.find_rig()
+    ctrl, cam, top = p["ctrl"], p["camera"], p["top"]
+    assert not bool(top.PropertyList.Find("Visibility").Data), "test premise: the top null is visible in the rig copy"
+    assert ctrl.IsVisible and cam.IsVisible, "IsVisible ctrl %s camera %s" % (ctrl.IsVisible, cam.IsVisible)
+    assert not cam.Pickable, "Camera_1P pickable"
+    assert cam.ViewOpticalCenter and cam.ViewDisplaySafeArea and str(cam.SafeAreaMode).endswith("kFBSafeAreaSquare"), \
+        "center %s safe area %s %s" % (cam.ViewOpticalCenter, cam.ViewDisplaySafeArea, cam.SafeAreaMode)
+    again = camera.ensure_camera_rig(cfg)
+    assert not again["created"] and not again["updated"], "second call: %s" % again
+    # an existing control that inherits visibility again is reported and fixed
+    ctrl.PropertyList.Find("Visibility Inheritance").Data = True
+    FBSystem().Scene.Evaluate()
+    assert not ctrl.IsVisible, "test premise: inheriting hides camera_CTRL"
+    fix = camera.ensure_camera_rig(cfg)
+    assert "camera_CTRL (visibility)" in fix["updated"] and ctrl.IsVisible, fix
+    rnd = camera.ensure_camera_rig(dict(cfg, safe_area="round"))
+    assert str(cam.SafeAreaMode).endswith("kFBSafeAreaRound") and any(u.startswith("Camera_1P") for u in rnd["updated"]), rnd
+    none = camera.ensure_camera_rig(dict(cfg, safe_area=None, show_center=False))
+    assert not cam.ViewDisplaySafeArea and not cam.ViewOpticalCenter, none
+    keep = camera.ensure_camera_rig(CFG)  # keys missing: the camera's values stay
+    assert not keep["updated"] and not cam.ViewDisplaySafeArea and not cam.ViewOpticalCenter, keep
+    return "created %d; then %s; %s; %s" % (len(rep["created"]), fix["updated"], rnd["updated"], none["updated"])
+
+
+def r_dry_run(ctx):
+    """ensure_camera_rig(dry_run=True) reports what a real call would do and changes nothing (census before == after)."""
+    cen = camera.census()
+    rep = camera.ensure_camera_rig(CFG, dry_run=True)
+    assert "camera_CTRL" in rep["created"] and camera.find_rig() is None, rep
+    assert camera.census() == cen, "the dry run built something"
+    camera.ensure_camera_rig(CFG)
+    rep = camera.ensure_camera_rig(CFG, dry_run=True)
+    assert not rep["created"] and not rep["updated"], "up-to-date rig: %s" % rep
+    p = camera.find_rig()
+    p["ctrl"].PropertyList.Find("Visibility Inheritance").Data = True
+    cen = camera.census()
+    rep = camera.ensure_camera_rig(dict(CFG, fov_horizontal_deg=70.0, rest_cm=dict(CFG["rest_cm"], up=150.0)), dry_run=True)
+    assert camera.census() == cen and bool(p["ctrl"].PropertyList.Find("Visibility Inheritance").Data), "dry run changed"
+    assert abs(p["camera"].FieldOfView - 90.0) < 1e-6, "dry run changed the fov"
+    want = {"camera_CTRL (visibility)", "camera_OFFSET_PARENT (rest_cm)"}
+    assert want <= set(rep["updated"]) and any(u.startswith("Camera_1P (FieldOfView") for u in rep["updated"]), rep
+    return "outdated: %s" % rep["updated"]
+
+
 def r_follow(ctx):
     camera.ensure_camera_rig(CFG)
     p = camera.find_rig()
@@ -620,6 +668,45 @@ def f_follow(ctx, take):
         msg, moved, turned, wr[0], wa[0], wb[0], turned, pr, no_cfg)
 
 
+def m_roll_forward(ctx):
+    """Zeroing roll keeps the look direction: the forward vector (row 0) of rotator_to_matrix ignores roll."""
+    worst = 0.0
+    for pitch, yaw, roll in ((0, 0, 30), (12.5, -40, 7), (-60, 170, -95), (89, 33, 180), (-5, 721, 45)):
+        a = cm.rotator_to_matrix(pitch, yaw, roll)[0]
+        b = cm.rotator_to_matrix(pitch, yaw, 0.0)[0]
+        worst = max(worst, max(abs(x - y) for x, y in zip(a, b)))
+    assert worst < 1e-12, "forward differs by %.2e" % worst
+    side = cm.rotator_to_matrix(10, 20, 30)[1]
+    assert max(abs(x - y) for x, y in zip(side, cm.rotator_to_matrix(10, 20, 0)[1])) > 0.1, "roll changes nothing at all?"
+    return "forward identical within %.1e for 5 rotators" % worst
+
+
+def f_follow_axes(ctx, take):
+    """The project's follow config (position_axes x / y, roll off): z and roll are 0 on every frame; x, y, pitch, yaw are
+    the curves of all axes on; the bake and the export agree."""
+    from test_face import _cfg
+    pcfg = _cfg()["camera"]
+    fol = pcfg["follow"]
+    assert fol.get("position_axes") == ["x", "y"] and fol.get("roll") is False, "project follow: %s" % fol
+    all_on = dict(pcfg, follow={k: v for k, v in fol.items() if k not in ("position_axes", "roll")})
+    s, e = _span(take)
+    got = camera.head_follow_curves(take, FAM, pcfg)
+    ref = camera.head_follow_curves(take, FAM, all_on)
+    z, roll = FAM + "_z", FAM + "_roll"
+    assert all(v == 0.0 for v in got[z]) and all(v == 0.0 for v in got[roll]), "z / roll not 0"
+    assert max(map(abs, ref[z])) > 1e-3 and max(map(abs, ref[roll])) > 1e-3, "test premise: z and roll move with all on"
+    same = [FAM + "_" + c for c in ("x", "y", "pitch", "yaw")]
+    w = _worst(got, ref, same)
+    assert w[0] < 1e-9, "kept channels differ: %.2e on %s at %s" % w
+    camera.ensure_camera_rig(pcfg)
+    msg = camera.bake_head_follow(take, FAM, pcfg)
+    exp = camera.curves_for_export(take, sc.joints_of(), s, e, FAM, pcfg)
+    we = _worst(exp, got, POS + ROT)
+    assert we[0] < 1e-3, "bake -> export differs: %.2e on %s at %s" % we
+    return "%s | all on: z peak %.3f cm, roll peak %.3f deg; export err %.1e" % (
+        msg, max(map(abs, ref[z])), max(map(abs, ref[roll])), we[0])
+
+
 # MARK: Tool
 
 def t_tool(ctx, dry_run=False):
@@ -656,17 +743,19 @@ def all_tests() -> list:
     out = [("new:Cam:FBMatrixLayout", "new", m_fbmatrix_layout), ("new:Cam:Signs", "new", m_signs),
            ("new:Cam:Translation", "new", m_translation), ("new:Cam:Composition", "new", m_composition),
            ("new:Cam:CharFrame", "new", m_character_frame), ("new:Cam:Unwrap", "new", m_unwrap),
-           ("new:Cam:RoundTrip", "new", m_round_trip)]
+           ("new:Cam:RoundTrip", "new", m_round_trip), ("new:Cam:RollForward", "new", m_roll_forward)]
     for key in ("F1", "rig"):
         out.append(("%s:CamRig:Build" % key, key, r_build))
     out += [("F1:CamRig:Idempotent", "F1", r_idempotent), ("F1:CamRig:SaveReopen", "F1", r_save_reopen),
             ("F1:CamRig:Remove", "F1", r_remove), ("F1:CamRig:FovUpdate", "F1", r_fov_update),
             ("rig:CamRig:Idempotent", "rig", r_idempotent), ("rig:CamRig:Remove", "rig", r_remove),
-            ("rig:CamRig:Follow", "rig", r_follow)]
+            ("rig:CamRig:Follow", "rig", r_follow), ("rig:CamRig:Visible", "rig", r_visible),
+            ("rig:CamRig:DryRun", "rig", r_dry_run)]
     for key, take in (("F1", "Walk"), ("real", "Attack_01")):
         for tid, fn in (("Unkeyed", c_unkeyed), ("Keyed", c_keyed), ("Apply", c_apply), ("Export", c_export),
                         ("Gate", c_gate), ("NoRig", c_no_rig)):
             out.append(("%s:CamCurves:%s:%s" % (key, tid, take), key, lambda c, fn=fn, take=take: fn(c, take)))
     out.append(("real:CamFollow:Attack_01", "real", lambda c: f_follow(c, "Attack_01")))
+    out.append(("real:CamFollow:Axes:Attack_01", "real", lambda c: f_follow_axes(c, "Attack_01")))
     out += [("rig:CamTool", "rig", t_tool),("F1:CamTool:DryRun", "F1", lambda c: t_tool(c, dry_run=True))]
     return out

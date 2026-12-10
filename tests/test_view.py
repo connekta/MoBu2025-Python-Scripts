@@ -141,6 +141,9 @@ def r_on_off(ctx):
     face._find_any(hide[0]).Show = False  # hidden by hand before: must stay hidden after OFF
     before = _shows(hide)
     picture_before = bool(board["picture"].Show)
+    rig = camera.find_rig()
+    pane0 = FBSystem().Renderer.GetCameraInPane(0)
+    assert pane0 is not None and pane0.Name != rig["camera"].Name, "pane 0 already shows %s" % (pane0 and pane0.Name)
     lines = view.set_first_person_view(cfg, True)
     assert not [l for l in lines if l.startswith("WARNING")], lines
     assert not any(_shows(hide).values()) and not board["root"].Show and not board["picture"].Show, lines
@@ -148,11 +151,14 @@ def r_on_off(ctx):
     assert abs(_shape_value(cfg) - 100.0) < 1e-6, _shape_value(cfg)
     st = view.first_person_view_state(cfg)
     assert st.startswith("on"), st
-    rig = camera.find_rig()
     assert rig["ctrl"].PropertyList.Find(view.STATE_PROP) is not None, "state not on the camera rig's control"
-    viewer = [l for l in lines if l.startswith("Viewer")]
     pane = FBSystem().Renderer.GetCameraInPane(0)
-    assert viewer and pane is not None and pane.Name == rig["camera"].Name, "%s; pane %s" % (viewer, pane and pane.Name)
+    assert not [l for l in lines if l.startswith("Viewer")] and pane is not None and pane.LongName == pane0.LongName, \
+        "the view changed the viewer's camera: %s; pane %s" % (lines, pane and pane.Name)
+    viewer = view.look_through_camera()
+    pane = FBSystem().Renderer.GetCameraInPane(0)
+    assert viewer.startswith("Viewer:") and pane is not None and pane.Name == rig["camera"].Name, \
+        "%s; pane %s" % (viewer, pane and pane.Name)
     off = view.set_first_person_view(cfg, False)
     assert _shows(hide) == before and bool(board["picture"].Show) == picture_before and board["root"].Show, off
     assert abs(_shape_value(cfg)) < 1e-6 and view.first_person_view_state(cfg).startswith("off")
@@ -163,7 +169,82 @@ def r_on_off(ctx):
     assert _shows(hide) == before and board["root"].Show, "after ON twice + OFF: %s" % _shows(hide)
     again = view.set_first_person_view(cfg, False)
     assert _shows(hide) == before and "not on" in again[-1], again
-    return "%s | %s | %s" % (lines[-2], viewer[0], off[-1])
+    return "%s | %s | %s" % (lines[-1], viewer, off[-1])
+
+
+def _g(m):
+    mm = FBMatrix()
+    m.GetMatrix(mm)
+    return [float(mm[i]) for i in range(16)]
+
+
+def _aim_err(box, cam, dist):
+    """Distance between the box and the camera position + its look direction (local +X) x dist, in cm."""
+    b, c = _g(box), _g(cam)
+    want = [c[12 + k] + c[k] * dist for k in range(3)]
+    return max(abs(b[12 + k] - want[k]) for k in range(3))
+
+
+def r_aim_box(ctx):
+    """The aim box: created hidden in front of the rest camera, follows the root, not camera_CTRL; shown only while ON."""
+    cfg = _rig_cfg(ctx)
+    ab = cfg["camera"]["view"]["aim_box"]
+    dist = float(ab["distance_cm"])
+    no_rig = view.ensure_aim_box(cfg)
+    assert no_rig == ["No camera rig: no aim box"] and not view.has_camera_rig(), no_rig
+    camera.ensure_camera_rig(cfg["camera"])
+    assert view.has_camera_rig()
+    cen0 = camera.census()
+    first = view.ensure_aim_box(cfg)
+    rig = camera.find_rig()
+    box, cam, ctrl = rig["aim"], rig["camera"], rig["ctrl"]
+    assert box is not None and "created" in first[0] and box.Name == ab["name"], first
+    assert box.Parent.LongName == rig["offset_parent"].LongName, "parent %s" % box.Parent.Name
+    assert not box.Show and not box.Pickable and box.IsVisible, "Show %s Pickable %s IsVisible %s" % (
+        box.Show, box.Pickable, box.IsVisible)
+    assert abs(box.Size - float(ab["size_cm"]) * view.AIM_SIZE_PER_CM) < 1e-6, box.Size
+    assert all(box.PropertyList.Find(n).IsLocked() for n in ("Lcl Translation", "Lcl Rotation", "Lcl Scaling")), "not locked"
+    e0 = _aim_err(box, cam, dist)
+    assert e0 < 0.01, "box %.4f cm off the camera's aim at rest" % e0
+    bad = camera.unexpected_changes(cen0, camera.census(), camera.rig_long_names())
+    assert not bad and box.LongName in camera.rig_long_names(), "census: %s" % bad
+    again = view.ensure_aim_box(cfg)
+    assert again == ["Aim box %s unchanged" % ab["name"]], again
+    # camera_CTRL moved / turned: the box stays (it marks the REST aim)
+    b0 = _g(box)[12:15]
+    ctrl.SetVector(FBVector3d(4, -3, 6), FBModelTransformationType.kModelTranslation, False)
+    ctrl.SetVector(FBVector3d(10, 25, -5), FBModelTransformationType.kModelRotation, False)
+    FBSystem().Scene.Evaluate()
+    b1 = _g(box)[12:15]
+    assert max(abs(a - b) for a, b in zip(b0, b1)) < 1e-6, "box moved with camera_CTRL: %s -> %s" % (b0, b1)
+    assert _aim_err(box, cam, dist) > 1.0, "camera turned but still aims at the box"
+    ctrl.SetVector(FBVector3d(0, 0, 0), FBModelTransformationType.kModelTranslation, False)
+    ctrl.SetVector(FBVector3d(0, 0, 0), FBModelTransformationType.kModelRotation, False)
+    # the root moves: the box follows and still sits on the rest aim
+    rc = face._find_any("root_CTRL")
+    assert rc is not None, "no root_CTRL"
+    rc.SetVector(FBVector3d(30, 0, 50), FBModelTransformationType.kModelTranslation, False)
+    rc.SetVector(FBVector3d(0, 45, 0), FBModelTransformationType.kModelRotation, False)
+    FBSystem().Scene.Evaluate()
+    b2 = _g(box)[12:15]
+    moved = max(abs(a - b) for a, b in zip(b0, b2))
+    e2 = _aim_err(box, cam, dist)
+    assert moved > 40.0 and e2 < 0.01, "after the root moved: box moved %.2f cm, aim err %.4f" % (moved, e2)
+    # shown only while the view is on
+    on = view.set_first_person_view(cfg, True)
+    assert box.Show and any(l.startswith("Aim box") for l in on), on
+    off = view.set_first_person_view(cfg, False)
+    assert not box.Show, off
+    # no aim_box block: skipped
+    cfg2 = dict(cfg, camera=dict(cfg["camera"], view={k: v for k, v in cfg["camera"]["view"].items() if k != "aim_box"}))
+    assert view.ensure_aim_box(cfg2) == ["camera.view has no aim_box; no aim box"]
+    removed = camera.remove_camera_rig()
+    assert box_name_in(removed, ab["name"]), removed
+    return "%s; rest err %.4f cm, after root move %.4f cm (moved %.1f cm)" % (first[0], e0, e2, moved)
+
+
+def box_name_in(names, short):
+    return any(n.split(":")[-1] == short for n in names)
 
 
 def r_save_reopen(ctx):
@@ -202,4 +283,4 @@ def all_tests() -> list:
     return [("new:View:HeadVertices", "new", p_head_vertices),
             ("rig:View:Shape", "rig", r_shape), ("rig:View:WithFace", "rig", r_with_face),
             ("rig:View:OnOff", "rig", r_on_off), ("rig:View:SaveReopen", "rig", r_save_reopen),
-            ("rig:View:NoBlock", "rig", r_no_block)]
+            ("rig:View:NoBlock", "rig", r_no_block), ("rig:View:AimBox", "rig", r_aim_box)]
