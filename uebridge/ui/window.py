@@ -403,6 +403,28 @@ class BridgeWindow(QtWidgets.QMainWindow):
         for b in (self.cam_btn, self.twin_btn):
             b.setMinimumHeight(28)
             lay.addWidget(b, 0, Qt.AlignmentFlag.AlignLeft)
+        self.follow_row = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self.follow_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(QtWidgets.QLabel("Camera from head motion:"))
+        self.follow_pos = QtWidgets.QSpinBox()
+        self.follow_rot = QtWidgets.QSpinBox()
+        self.follow_smooth = QtWidgets.QSpinBox()
+        for label, spin, hi, tip in (("position %", self.follow_pos, 200, "How much of the eyes' movement the camera gets"),
+                                     ("rotation %", self.follow_rot, 200, "How much of the head's turn the camera gets"),
+                                     ("smooth (frames)", self.follow_smooth, 31, "Centred average over this many frames")):
+            spin.setRange(0, hi)
+            spin.setToolTip(tip)
+            row.addWidget(QtWidgets.QLabel(label))
+            row.addWidget(spin)
+        self.follow_btn = QtWidgets.QPushButton("Bake onto selected 1P takes")
+        self.follow_btn.setMinimumHeight(28)
+        self.follow_btn.clicked.connect(self.bake_head_follow)
+        row.addWidget(self.follow_btn)
+        row.addStretch(1)
+        self._follow_defaults = None
+        lay.addWidget(self.follow_row)
         self.fp_result = QtWidgets.QLabel()
         self.fp_result.setWordWrap(True)
         self.fp_result.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -561,6 +583,20 @@ class BridgeWindow(QtWidgets.QMainWindow):
         self.twin_btn.setEnabled(bool(imp) and ok)
         self.twin_btn.setToolTip(imp_why or "Make <take>_1P for every take selected on the Export tab")
         self.importer_why = imp_why
+        fol = self.model.follow_config()
+        cam_follow = bool(cam) and callable(getattr(cam, "bake_head_follow", None))
+        self.follow_row.setEnabled(bool(fol) and cam_follow and ok)
+        if not fol:
+            self.follow_row.setToolTip("The project config has no camera.follow block")
+        else:
+            self.follow_row.setToolTip("" if cam_follow else "Camera control " + (cam_why or "has no bake_head_follow"))
+            # Defaults from the config only when they change, so a refresh keeps the user's numbers.
+            key = (fol.get("amount", 1.0), fol.get("rotation_amount", 1.0), fol.get("smooth_frames", 0))
+            if key != self._follow_defaults:
+                self._follow_defaults = key
+                self.follow_pos.setValue(int(round(float(key[0]) * 100)))
+                self.follow_rot.setValue(int(round(float(key[1]) * 100)))
+                self.follow_smooth.setValue(int(key[2]))
         self.cam_status.setText(self.model.camera_status())
         self._game_selection_changed()
 
@@ -869,6 +905,15 @@ class BridgeWindow(QtWidgets.QMainWindow):
         if not self.twin_btn.isEnabled():
             return []
         lines = self.model.make_twins(self.selected_takes())
+        self.fp_result.setText("\n".join(lines))
+        self.refresh()
+        return lines
+
+    def bake_head_follow(self) -> List[str]:
+        if not self.follow_btn.isEnabled() or not self.follow_row.isEnabled():
+            return []
+        lines = self.model.bake_head_follow(self.selected_takes(), self.follow_pos.value() / 100.0,
+                                            self.follow_rot.value() / 100.0, self.follow_smooth.value())
         self.fp_result.setText("\n".join(lines))
         self.refresh()
         return lines

@@ -469,6 +469,10 @@ def apply_curves(take_name: str, curves: dict, family: str, cam_cfg: dict, start
         if take is None:
             raise BridgeError("No take named '%s'" % take_name)
         sysm.CurrentTake = take
+        # CRITICAL: keys go to the CURRENT layer; a copied multi-layer take may have an upper one current.
+        layer = take.GetCurrentLayer()
+        if layer != 0:
+            take.SetCurrentLayer(0)
         frames = list(range(int(start), int(start) + n))
         g = sc.sample_globals([root, parent], frames)
         tcols: List[List[float]] = [[], [], []]
@@ -493,7 +497,69 @@ def apply_curves(take_name: str, curves: dict, family: str, cam_cfg: dict, start
                 if not p.IsAnimated():
                     p.SetAnimated(True)
                 _key_curve(p.GetAnimationNode().FCurve, frames[0], curves[nm])
+        if layer != 0:
+            take.SetCurrentLayer(layer)
     return n
+
+
+# MARK: Follow the head
+
+def _follow_cfg(cam_cfg: dict) -> dict:
+    f = (cam_cfg or {}).get("follow")
+    if not isinstance(f, dict):
+        raise BridgeError("The project config has no camera.follow (position_joints, rotation_joint, amount, ...)")
+    return f
+
+
+def head_follow_curves(take_name: str, family: str, cam_cfg: dict, start=None, stop=None, amount=None,
+                       rotation_amount=None, smooth_frames=None, character=None) -> dict:
+    """The six "<family>_*" curves of camera_math.follow_curves for `take_name` (its span unless start / stop are given).
+    Joints are found by name from cam_cfg["follow"]; None arguments fall back to its amount / rotation_amount /
+    smooth_frames. Read only: the scene is left as it was."""
+    fol = _follow_cfg(cam_cfg)
+    ch = _character(character)
+    joints = sc.joints_of(ch)
+    by_name = {j.Name: j for j in joints}
+    want = list(fol.get("position_joints") or []) + [fol.get("rotation_joint") or ""]
+    missing = [n for n in want if n not in by_name]
+    if missing or not fol.get("position_joints"):
+        raise BridgeError("camera.follow names joints the scene does not have: %s"
+                          % (", ".join(repr(n) for n in missing) or "no position_joints"))
+    root, head = joints[0], by_name[fol["rotation_joint"]]
+    eyes = [by_name[n] for n in fol["position_joints"]]
+    amount = float(fol.get("amount", 1.0) if amount is None else amount)
+    rotation_amount = float(fol.get("rotation_amount", 1.0) if rotation_amount is None else rotation_amount)
+    smooth_frames = int(fol.get("smooth_frames", 0) if smooth_frames is None else smooth_frames)
+    with sc.SceneGuard():
+        take = sc.find_take(take_name)
+        if take is None:
+            raise BridgeError("No take named '%s'" % take_name)
+        FBSystem().CurrentTake = take
+        s, e = sc.take_span(take)
+        s = s if start is None else int(start)
+        e = e if stop is None else int(stop)
+        g = sc.sample_globals([root, head] + eyes, list(range(s, e + 1)))
+    return cm.follow_curves(g[root.LongName], [g[j.LongName] for j in eyes], g[head.LongName],
+                            root_rest_rotation(root), family, amount, rotation_amount, smooth_frames)
+
+
+def bake_head_follow(take_name: str, family: str, cam_cfg: dict, character=None, start=None, stop=None, amount=None,
+                     rotation_amount=None, smooth_frames=None) -> str:
+    """head_follow_curves keyed onto camera_CTRL in that take (apply_curves: translation / rotation only, no gates).
+    Returns a one-line message."""
+    fol = _follow_cfg(cam_cfg)
+    amount = float(fol.get("amount", 1.0) if amount is None else amount)
+    rotation_amount = float(fol.get("rotation_amount", 1.0) if rotation_amount is None else rotation_amount)
+    smooth_frames = int(fol.get("smooth_frames", 0) if smooth_frames is None else smooth_frames)
+    take = sc.find_take(take_name)
+    if take is None:
+        raise BridgeError("No take named '%s'" % take_name)
+    s = sc.take_span(take)[0] if start is None else int(start)
+    curves = head_follow_curves(take_name, family, cam_cfg, s, stop, amount, rotation_amount, smooth_frames, character)
+    n = apply_curves(take_name, curves, family, cam_cfg, s, character)
+    sm = ("smoothed over %d frames" % smooth_frames) if smooth_frames > 1 else "not smoothed"
+    return "camera follows the head: position %g %%, rotation %g %%, %s, %d frames" % (
+        round(amount * 100.0, 1), round(rotation_amount * 100.0, 1), sm, n)
 
 
 # MARK: Census (for the rig tool and tests)

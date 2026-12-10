@@ -530,6 +530,96 @@ def c_no_rig(ctx, take):
     return "None without camera_CTRL"
 
 
+# MARK: Follow the head
+
+FOLLOW = {"position_joints": ["eye_l", "eye_r"], "rotation_joint": "head", "amount": 0.3, "rotation_amount": 0.3,
+          "smooth_frames": 5, "on_twin": True}
+CFG_F = dict(CFG, follow=FOLLOW)
+POS = ["%s_%s" % (FAM, c) for c in ("x", "y", "z")]
+ROT = ["%s_%s" % (FAM, c) for c in ("pitch", "yaw", "roll")]
+
+
+def _worst(a: dict, b: dict, names, scale_b=1.0):
+    w = (0.0, None, None)
+    for k in names:
+        for i, (x, y) in enumerate(zip(a[k], b[k])):
+            if abs(x - scale_b * y) > w[0]:
+                w = (abs(x - scale_b * y), k, i)
+    return w
+
+
+def _follow_reference(take):
+    """to_curves of a control on the eye midpoint turning with the head (not through follow_curves), minus frame 0."""
+    js = {j.Name: j for j in sc.joints_of()}
+    root, head, eyes = sc.joints_of()[0], js["head"], [js["eye_l"], js["eye_r"]]
+    s, e = _span(take)
+    FBSystem().CurrentTake = sc.find_take(take)
+    g = sc.sample_globals([root, head] + eyes, list(range(s, e + 1)))
+    rest = camera.root_rest_rotation(root)
+    cams, h0 = [], None
+    for i in range(e - s + 1):
+        f = cm.character_frame(cm.from_fb(g[root.LongName][i]), rest)
+        h = cm.rot3_of(cm.mat_mul(cm.rigid_inverse(f), cm.from_fb(g[head.LongName][i])))
+        h0 = h0 or cm.transpose(h)
+        mid = [(g[eyes[0].LongName][i][12 + k] + g[eyes[1].LongName][i][12 + k]) / 2.0 for k in range(3)]
+        rot_g = cm.mat_mul(cm.rot3_of(f), cm.mat_mul(h, h0))
+        cams.append(cm.to_fb(cm.make_transform(rot_g, mid)))
+    ref = cm.to_curves(g[root.LongName], cams, rest, CFG, FAM)
+    for k in POS:
+        ref[k] = [v - ref[k][0] for v in ref[k]]
+    return ref
+
+
+def f_follow(ctx, take):
+    camera.ensure_camera_rig(CFG_F)
+    s, e = _span(take)
+    full = camera.head_follow_curves(take, FAM, CFG_F, amount=1.0, rotation_amount=1.0, smooth_frames=0)
+    assert sorted(full) == sorted(POS + ROT), sorted(full)
+    assert all(abs(v[0]) < 1e-9 for v in full.values()), "frame 0 not 0: %s" % {k: v[0] for k, v in full.items()}
+    moved = max(abs(v) for k in POS for v in full[k])
+    turned = max(abs(v) for k in ROT for v in full[k])
+    assert moved > 0.5 and turned > 0.5, "the head hardly moves in %s (%.3f cm, %.3f deg)" % (take, moved, turned)
+    ref = _follow_reference(take)
+    wr = _worst(full, ref, POS + ROT)
+    assert wr[0] < 1e-4, "follow_curves differs from to_curves of a head-turned control: %.2e on %s at %s" % wr
+    # (a) bake, then the export reads the same curves back; only camera_CTRL in this take changes
+    before = sc.snapshot()
+    msg = camera.bake_head_follow(take, FAM, CFG_F, amount=1.0, rotation_amount=1.0, smooth_frames=0)
+    after = sc.snapshot()
+    got = camera.curves_for_export(take, sc.joints_of(), s, e, FAM, CFG_F)
+    wa = _worst(got, full, POS + ROT)
+    assert wa[0] < 1e-3, "bake -> export differs: %.2e on %s at frame %s" % wa
+    assert all(abs(got[k][0]) < 1e-3 for k in POS + ROT), "exported frame 0 not 0"
+    assert all(all(v == 0.0 for v in got[g]) for g in camera.property_names(CFG_F)), "gates changed by the bake"
+    other = [k for k, h in before["curves"].items() if after["curves"].get(k) != h and k.split("|")[2] != "camera_CTRL"]
+    assert not other, "bake changed curves outside camera_CTRL: %s" % other[:5]
+    other_takes = [k for k, h in before["curves"].items() if after["curves"].get(k) != h and not k.startswith(take + "|")]
+    assert not other_takes, "bake changed other takes: %s" % other_takes[:5]
+    # (b) 30 %
+    part = camera.head_follow_curves(take, FAM, CFG_F, amount=0.3, rotation_amount=0.3, smooth_frames=0)
+    wb = _worst(part, full, POS, 0.3)
+    assert wb[0] < 1e-4, "position at 30 %% is not 0.3 x: %.2e on %s at %s" % wb
+    for k in ROT:
+        assert max(map(abs, part[k])) <= max(map(abs, full[k])) + 1e-9, "%s not smaller at 30 %%" % k
+    pr = max(abs(v) for k in ROT for v in part[k])
+    assert pr < 0.5 * turned, "rotation at 30 %% peaks at %.3f deg, full %.3f" % (pr, turned)
+    # (c) smoothing keeps the ends
+    sm = camera.head_follow_curves(take, FAM, CFG_F, amount=1.0, rotation_amount=1.0, smooth_frames=5)
+    for k in POS + ROT:
+        assert abs(sm[k][0] - full[k][0]) < 1e-9 and abs(sm[k][-1] - full[k][-1]) < 1e-9, "%s ends moved" % k
+    diff = max(abs(a - b) for k in POS + ROT for a, b in zip(sm[k], full[k]))
+    assert diff > 1e-4, "smoothing changed nothing"
+    # (d) no follow block
+    try:
+        camera.head_follow_curves(take, FAM, CFG)
+    except camera.BridgeError as e:
+        no_cfg = str(e)
+    else:
+        raise AssertionError("no camera.follow was not refused")
+    return "%s | moved %.2f cm, turned %.2f deg, ref %.1e, export %.1e, 30%% %.1e, rot peak %.2f -> %.2f | %s" % (
+        msg, moved, turned, wr[0], wa[0], wb[0], turned, pr, no_cfg)
+
+
 # MARK: Tool
 
 def t_tool(ctx, dry_run=False):
@@ -577,5 +667,6 @@ def all_tests() -> list:
         for tid, fn in (("Unkeyed", c_unkeyed), ("Keyed", c_keyed), ("Apply", c_apply), ("Export", c_export),
                         ("Gate", c_gate), ("NoRig", c_no_rig)):
             out.append(("%s:CamCurves:%s:%s" % (key, tid, take), key, lambda c, fn=fn, take=take: fn(c, take)))
-    out += [("rig:CamTool", "rig", t_tool), ("F1:CamTool:DryRun", "F1", lambda c: t_tool(c, dry_run=True))]
+    out.append(("real:CamFollow:Attack_01", "real", lambda c: f_follow(c, "Attack_01")))
+    out += [("rig:CamTool", "rig", t_tool),("F1:CamTool:DryRun", "F1", lambda c: t_tool(c, dry_run=True))]
     return out

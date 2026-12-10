@@ -247,6 +247,89 @@ def to_curves(root_globals: Sequence[Sequence[float]], cam_globals: Sequence[Seq
     return {name: col for name, col in zip(curve_names(family), cols)}
 
 
+# MARK: Follow the head
+
+def _rot_to_quat(r: Mat) -> List[float]:
+    """(w, x, y, z) of a proper 3x3 rotation (Shepperd's method), w >= 0 so the angle is the short way round."""
+    tr = r[0][0] + r[1][1] + r[2][2]
+    if tr > 0.0:
+        s = math.sqrt(tr + 1.0) * 2.0
+        q = [0.25 * s, (r[2][1] - r[1][2]) / s, (r[0][2] - r[2][0]) / s, (r[1][0] - r[0][1]) / s]
+    elif r[0][0] > r[1][1] and r[0][0] > r[2][2]:
+        s = math.sqrt(1.0 + r[0][0] - r[1][1] - r[2][2]) * 2.0
+        q = [(r[2][1] - r[1][2]) / s, 0.25 * s, (r[0][1] + r[1][0]) / s, (r[0][2] + r[2][0]) / s]
+    elif r[1][1] > r[2][2]:
+        s = math.sqrt(1.0 + r[1][1] - r[0][0] - r[2][2]) * 2.0
+        q = [(r[0][2] - r[2][0]) / s, (r[0][1] + r[1][0]) / s, 0.25 * s, (r[1][2] + r[2][1]) / s]
+    else:
+        s = math.sqrt(1.0 + r[2][2] - r[0][0] - r[1][1]) * 2.0
+        q = [(r[1][0] - r[0][1]) / s, (r[0][2] + r[2][0]) / s, (r[1][2] + r[2][1]) / s, 0.25 * s]
+    return q if q[0] >= 0.0 else [-v for v in q]
+
+
+def _quat_to_rot(q: Sequence[float]) -> Mat:
+    w, x, y, z = q
+    return [[1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+            [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+            [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)]]
+
+
+def scale_rotation(r: Mat, amount: float) -> Mat:
+    """Same axis, angle * amount (identity when the angle is ~0)."""
+    w, x, y, z = _rot_to_quat(r)
+    n = math.sqrt(x * x + y * y + z * z)
+    if n < 1e-12:
+        return identity(3)
+    half = math.atan2(n, w) * float(amount)
+    s = math.sin(half) / n
+    return _quat_to_rot([math.cos(half), x * s, y * s, z * s])
+
+
+def smooth(values: Sequence[float], width: int) -> List[float]:
+    """Centred moving average over `width` frames; the radius shrinks at the ends, so the first and last value stay."""
+    r = int(width or 0) // 2
+    n = len(values)
+    if r <= 0:
+        return [float(v) for v in values]
+    out = []
+    for i in range(n):
+        k = min(r, i, n - 1 - i)
+        out.append(sum(values[i - k:i + k + 1]) / float(2 * k + 1))
+    return out
+
+
+def follow_curves(root_globals: Sequence[Sequence[float]], eye_globals: Sequence[Sequence[Sequence[float]]],
+                  head_globals: Sequence[Sequence[float]], root_rest_rot, family: str, amount: float = 1.0,
+                  rotation_amount: float = 1.0, smooth_frames: int = 0) -> Dict[str, List[float]]:
+    """The head's motion since the first frame as camera curves. Per frame fb lists of the root, of each position joint
+    (eye_globals[joint][frame]; their translations are averaged) and of the rotation joint. Position = amount x the eye
+    midpoint's move in the character frame (game axes); rotation = the head's turn in the character frame since the first
+    frame, its angle x rotation_amount. With 1 / 1 / 0 this equals to_curves of a control on the eye midpoint turning with
+    the head, minus its first-frame position."""
+    n = len(root_globals)
+    if len(head_globals) != n or any(len(e) != n for e in eye_globals) or not eye_globals:
+        raise ValueError("follow_curves: frame counts differ (root %d, head %d, eyes %s)"
+                         % (n, len(head_globals), [len(e) for e in eye_globals]))
+    rest3 = as_rot3(root_rest_rot)
+    cols: List[List[float]] = [[] for _ in CHANNELS]
+    p0 = None
+    h0t = None
+    for i in range(n):
+        inv_f = rigid_inverse(character_frame(from_fb(root_globals[i]), rest3))
+        mid = [sum(float(e[i][12 + k]) for e in eye_globals) / len(eye_globals) for k in range(3)]
+        p = mobu_to_game(mat_vec(inv_f, mid + [1.0])[:3])
+        h = rot3_of(mat_mul(inv_f, from_fb(head_globals[i])))
+        if p0 is None:
+            p0, h0t = p, transpose(h)
+        d = scale_rotation(mat_mul(h, h0t), rotation_amount)
+        for k, v in enumerate([amount * (p[j] - p0[j]) for j in range(3)] + mobu_rot_to_rotator(d)):
+            cols[k].append(v)
+    cols[4] = unwrap_degrees(cols[4])
+    cols[5] = unwrap_degrees(cols[5])
+    cols = [smooth(c, smooth_frames) for c in cols]
+    return {name: col for name, col in zip(curve_names(family), cols)}
+
+
 def from_curves(curves: Dict[str, Sequence[float]], family: str, cam_cfg: dict) -> List[dict]:
     """Inverse of to_curves: per frame {"t": xyz, "R": 3x3, "euler_xyz": rx ry rz, "matrix": 4x4} of the control relative
     to the character frame, in MotionBuilder axes (t includes the rest eye position). Missing channels count as 0."""

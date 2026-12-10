@@ -608,7 +608,8 @@ def _key_file_motion(take, joints, file_globals: dict, frames: list, prepared: s
                         j.SetVector(FBVector3d(*r_), R, False)
                         j.SetVector(FBVector3d(1.0, 1.0, 1.0), S, False)
                         fallback.add(j.LongName)
-                        true_scales[j.LongName].append([x if abs(x) >= MIN_SCALE else MIN_SCALE for x in s_])
+                        # Owner 2026-12-10: no joint is hidden by scale; a zero in a file (old big-hand clips) comes in as 1.
+                        true_scales[j.LongName].append([x if abs(x) >= MIN_SCALE else 1.0 for x in s_])
                     else:
                         j.SetMatrix(_fbmatrix(file_globals[j.Name][i]), FBModelTransformationType.kModelTransformation, True)
                         true_scales[j.LongName].append(None)
@@ -740,7 +741,7 @@ def _to_controls(take, state: _State, character, pairs: List[MarkerPair], frames
 def _measure(file_globals: dict, joints, frames: list) -> tuple:
     """(worst_cm, joint@frame, worst_rot, rot joint@frame, zero_scaled) of the live joints (current take) against the
     file. A joint scaled to zero in the file is compared on translation only (its rotation is undefined, its scale is
-    clamped to MIN_SCALE); `zero_scaled` counts those samples. NaN counts as infinitely wrong."""
+    imported as 1); `zero_scaled` counts those samples. NaN counts as infinitely wrong."""
     live = sc.sample_globals(joints, frames)
     wt, wr = (0.0, "", None), (0.0, "", None)
     hidden = 0
@@ -881,10 +882,10 @@ def import_fbx_as_take(fbx_path: str, take_name: Optional[str] = None, character
         if info["converted"]:
             parts.append("converted: " + ", ".join(info["converted"]))
         if hidden:
-            parts.append("%d zero-scale joint samples compared on translation only (scale clamped to %g)" % (hidden, MIN_SCALE))
+            parts.append("%d joint samples have scale 0 in the file: imported with scale 1 (nothing is hidden by scale)" % hidden)
         if res.invalid:
-            parts.append("%d joints have NaN in the file and were NOT imported: %s" % (len(res.invalid),
-                                                                                     ", ".join(res.invalid[:8])))
+            parts.append("%d joints have no valid transform in the file (scaled to 0 in the game clip) and keep their rest "
+                         "pose at scale 1: %s" % (len(res.invalid), ", ".join(res.invalid[:8])))
         if res.missing:
             parts.append("%d scene joints not in the file (no keys): %s" % (len(res.missing), ", ".join(res.missing[:8])))
         if res.extra:

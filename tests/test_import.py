@@ -17,6 +17,7 @@ import uebridge  # noqa: E402
 from uebridge import BridgeError  # noqa: E402
 from uebridge import importer as im  # noqa: E402
 from uebridge import scene as sc  # noqa: E402
+from uebridge.export import ExportJob, export_take  # noqa: E402
 from uebridge.fbxfile import _fbx, read_fbx  # noqa: E402
 from test_export import _export, _require_ok  # noqa: E402
 
@@ -483,6 +484,84 @@ def t_draft(ctx):
     return " | ".join(out)
 
 
+# MARK: Hidden joints (NaN in the file)
+
+BIG_HANDS = ("big_hand_l", "big_hand_r")
+
+
+def _nan_big_hands(src: str, dst: str) -> None:
+    """Copy of `src` whose big hands carry NaN rotation keys, like an Unreal export of a zero-scaled big hand."""
+    fbx = _fbx()
+    mgr = fbx.FbxManager.Create()
+    try:
+        s = im.load_sdk_scene(fbx, mgr, src)
+        stack = s.GetSrcObject(fbx.FbxCriteria.ObjectType(fbx.FbxAnimStack.ClassId), 0)
+        layer = stack.GetMember(fbx.FbxCriteria.ObjectType(fbx.FbxAnimLayer.ClassId), 0)
+        span = stack.GetLocalTimeSpan()
+        done = []
+        for i in range(s.GetNodeCount()):
+            node = s.GetNode(i)
+            if node.GetName() not in BIG_HANDS:
+                continue
+            for ax in ("X", "Y", "Z"):
+                c = node.LclRotation.GetCurve(layer, ax, True)
+                c.KeyModifyBegin()
+                if c.KeyGetCount() == 0:
+                    for t in (span.GetStart(), span.GetStop()):
+                        c.KeyAdd(t)
+                for k in range(c.KeyGetCount()):
+                    c.KeySetValue(k, float("nan"))
+                c.KeyModifyEnd()
+            done.append(node.GetName())
+        assert sorted(done) == sorted(BIG_HANDS), "big hands in the file: %s" % done
+        im.save_sdk_scene(fbx, mgr, s, dst)
+    finally:
+        mgr.Destroy()
+
+
+def _marker(name):
+    return [c for c in FBSystem().Scene.Components if isinstance(c, FBModel) and c.Name == name][0]
+
+
+def _scale_at(model, frame):
+    sc.preroll(frame)
+    FBPlayerControl().Goto(sc.frame_time(frame))
+    FBSystem().Scene.Evaluate()
+    return [float(v) for v in model.Scaling.Data]
+
+
+def t_nan_hands_stay_visible(ctx):
+    """Joints with NaN in the file (an Unreal export of a clip whose big hands were scaled to 0): they are not imported
+    and keep scale 1 in the new take (owner 2026-12-10: nothing is hidden by scale); the rest imports as before."""
+    sysm = FBSystem()
+    take = sysm.CurrentTake.Name
+    job, ex = _export(ctx, take)
+    _require_ok(ex)
+    src = os.path.join(_work(ctx, "src"), "nan_hands.fbx")
+    _nan_big_hands(ex.path, src)
+    g = read_fbx(src)["globals"]
+    nan = sorted(n for n, fr in g.items() if any(x != x for m in fr for x in m))
+    assert set(BIG_HANDS) <= set(nan), "setup: the big hands are not NaN in the file (%s)" % nan[:6]
+    res = im.import_fbx_as_take(src, work_dir=_work(ctx, "prep"))
+    assert res.ok, "import failed: %s" % res.error
+    assert sorted(res.invalid) == nan, "invalid %s, file NaN %s" % (res.invalid[:6], nan[:6])
+    assert "keep their rest pose at scale 1" in res.message, res.message
+    assert res.worst_cm <= TOL_CM and res.worst_rot <= TOL_ROT, "motion differs from the file: %s" % res.message
+    sysm.CurrentTake = sc.find_take(res.take_name)
+    for c in [b + "_CTRL" for b in BIG_HANDS]:
+        for f in (res.start, res.stop):
+            s = _scale_at(_marker(c), f)
+            assert all(abs(v - 1.0) < 1e-6 for v in s), "%s scale at frame %d in the new take is %s" % (c, f, s)
+    joints = sc.joints_of()
+    bad = [n for n, per in sc.sample_globals(joints, sorted({res.start, res.stop})).items()
+           if any(x != x for m in per for x in m)]
+    assert not bad, "NaN in the new take: %s" % bad[:6]
+    out = export_take(ExportJob(take_name=res.take_name, path=ctx.path_for(res.take_name), joints=joints))
+    assert out.ok, "export of the imported take failed: %s" % out.error
+    assert not out.warnings, "export warnings: %s" % out.warnings
+    return res.message
+
+
 # MARK: Test table
 
 def all_tests() -> list:
@@ -505,5 +584,6 @@ def all_tests() -> list:
         ("real:IMP:fail_rig", "real", lambda c: t_fail_midway(c, "Attack_01", "after_rig")),
         ("real:IMP:twin:Attack_02", "real", lambda c: t_twin_real(c, "Attack_02")),
         ("rig:IMP:old_into_rig", "rig", t_rig_old),
+        ("rig:IMP:nan_hands_stay_visible", "rig", t_nan_hands_stay_visible),
     ]
     return out

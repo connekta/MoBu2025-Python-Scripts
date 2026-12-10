@@ -358,6 +358,54 @@ def uir_real_export(ctx):
     return "%d rows; %s" % (n_rows, "; ".join(l.text for l in lines))
 
 
+def _base_keys(take_name, model_name):
+    """Keys on the model's Lcl Translation / Rotation on the BASE layer of the take (upper layers are never read)."""
+    sysm = FBSystem()
+    cur_take = sysm.CurrentTake
+    take = [t for t in sysm.Scene.Takes if t.Name == take_name][0]
+    sysm.CurrentTake = take
+    layer = take.GetCurrentLayer()
+    take.SetCurrentLayer(0)
+    try:
+        mdl = [c for c in sysm.Scene.Components if isinstance(c, FBModel) and c.Name == model_name][0]
+        n = 0
+        for p in (mdl.Translation, mdl.Rotation):
+            if p.IsAnimated():
+                n += sum(len(nd.FCurve.Keys) for nd in p.GetAnimationNode().Nodes)
+        return n
+    finally:
+        take.SetCurrentLayer(layer)
+        sysm.CurrentTake = cur_take
+
+
+def uir_twin_follow(ctx):
+    """make_twins through the model with camera.follow on_twin: no rig = said so, twin kept; with the rig = baked."""
+    root = make_project(ctx)
+    open_in_project(ctx, root)
+    model = m.BridgeModel()
+    model.reload()
+    assert not model.error, model.error
+    fol = model.follow_config()
+    assert fol and fol.get("on_twin"), "the project config has no camera.follow with on_twin: %s" % fol
+    lines = model.make_twins(["Attack_01"])
+    assert len(lines) == 1 and "no camera control in this scene" in lines[0], lines
+    assert "Attack_01_1P" in [t.Name for t in FBSystem().Scene.Takes], "twin missing without a rig"
+    assert "Camera control done" in model.ensure_camera(), "rig build failed"
+    lines2 = model.make_twins(["Attack_02"])
+    assert len(lines2) == 1 and "follows the head" in lines2[0], lines2
+    keys = _base_keys("Attack_02_1P", "camera_CTRL")
+    assert keys > 0, "camera_CTRL has no keys in Attack_02_1P"
+    assert _base_keys("Attack_02", "camera_CTRL") == 0, "the 3P take's camera_CTRL got keys"
+    lines3 = model.bake_head_follow(["Attack_02_1P", "Attack_01"], 0.5, 0.5, 3)
+    assert "follows the head: position 50 %" in lines3[0] and "not a first-person take" in lines3[1], lines3
+    w = _win()
+    assert w.follow_row.isEnabled(), w.follow_row.toolTip()
+    vals = (w.follow_pos.value(), w.follow_rot.value(), w.follow_smooth.value())
+    assert vals == (int(round(fol["amount"] * 100)), int(round(fol["rotation_amount"] * 100)), fol["smooth_frames"]), vals
+    _close(w)
+    return "%s | %s | %d keys | %s | spins %s" % (lines[0][-60:], lines2[0][-110:], keys, lines3, vals)
+
+
 def all_tests() -> list:
     return [
         ("F1:UI1:list_folder", "F1", ui1_list_and_folder),
@@ -368,4 +416,5 @@ def all_tests() -> list:
         ("F1:UI6:modules_missing", "F1", ui6_modules_missing),
         ("F1:UI7:reopen", "F1", ui7_reopen),
         ("real:UIr:export", "real", uir_real_export),
+        ("real:UIr:twin_follow", "real", uir_twin_follow),
     ]

@@ -462,17 +462,33 @@ class BridgeModel:
         if mod is None:
             return ["Import " + why]
         lines = []
+        made = []
+        prefix = (self.data or {}).get("prefix") or ""
         for e in entries:
             if not e.get("fbx_exists"):
                 lines.append("%s: no FBX on disk" % e.get("asset"))
                 continue
+            # The take is named after the asset (a file exported by Unreal calls its take "Unreal Take").
+            name = e["asset"].rsplit("/", 1)[-1]
+            if prefix and name.startswith(prefix) and len(name) > len(prefix):
+                name = name[len(prefix):]
             try:
-                r = mod.import_fbx_as_take(e["fbx"])
+                r = mod.import_fbx_as_take(e["fbx"], take_name=name)
             except Exception as ex:  # the contract says it never raises; a half-written module might
                 lines.append("%s: import failed: %s" % (e["asset"], ex))
                 continue
             lines.append(format_import(e["asset"], r))
+            if getattr(r, "ok", False) and getattr(r, "take_name", ""):
+                made.append((r.take_name, e["asset"]))
         self.reload()
+        # An export of the new take must go back to the asset it came from, whatever folder its group has.
+        linked = False
+        for take, asset in made:
+            row = self.rows.get(take)
+            if row is not None and (row.asset or "").lower() != asset.lower():
+                linked = self.link_asset(take, asset) is None or linked
+        if linked:
+            self.reload()
         return lines
 
     # MARK: First person
@@ -520,14 +536,65 @@ class BridgeModel:
         if not takes:
             return ["Select takes on the Export tab first"]
         lines = []
+        follow = bool((self.follow_config() or {}).get("on_twin"))
         for t in takes:
             try:
                 twin, msg = mod.make_twin(t, self.cfg)
-                lines.append("%s -> %s%s" % (t, twin, (": " + msg) if msg else ""))
+                line = "%s -> %s%s" % (t, twin, (": " + msg) if msg else "")
             except BridgeError as e:
                 lines.append("%s: %s" % (t, e))
+                continue
             except Exception as e:
                 lines.append("%s: failed: %s" % (t, e))
+                continue
+            if follow:
+                # The twin stays whatever the bake does; its result is only appended.
+                line += "; " + self._follow_one(twin)
+            lines.append(line)
+        self.reload()
+        return lines
+
+    def follow_config(self) -> Optional[dict]:
+        """The project's camera.follow block, or None."""
+        f = ((self.cfg or {}).get("camera") or {}).get("follow")
+        return f if isinstance(f, dict) else None
+
+    def _family_of(self, take: str) -> str:
+        """Same decision as the export (batch.plan): the take's group family through cfg camera.families."""
+        infos = parse_takes(scene_take_names(), self.cfg.get("pair_suffix", "_1P"))
+        ti = next((i for i in infos if i.name == take), None)
+        if ti is None:
+            raise BridgeError("No take named '%s'" % take)
+        return sf.family_for(self.data or {"groups": {}}, ti, self.cfg, infos)
+
+    def _follow_one(self, take: str, **numbers) -> str:
+        """One take's head-follow bake as text; never raises."""
+        mod, why = optional_module("camera", CAMERA_ATTRS + ("bake_head_follow",))
+        if mod is None:
+            return "camera follow " + why
+        try:
+            if mod.find_rig() is None:
+                return "no camera control in this scene, camera left at rest"
+            return mod.bake_head_follow(take, self._family_of(take), self.cfg.get("camera") or {}, **numbers)
+        except BridgeError as e:
+            return "camera follow not baked: %s" % e
+        except Exception as e:
+            return "camera follow failed: %s" % e
+
+    def bake_head_follow(self, takes: List[str], amount: float, rotation_amount: float, smooth_frames: int) -> List[str]:
+        """Bake "camera follows the head" onto each selected first-person take with these numbers (fractions, frames)."""
+        if not self.cfg:
+            return ["No project: %s" % self.error]
+        if not takes:
+            return ["Select takes on the Export tab first"]
+        lines = []
+        for t in takes:
+            row = self.rows.get(t)
+            if row is None or row.kind != "1P":
+                lines.append("%s: not a first-person take" % t)
+                continue
+            lines.append("%s: %s" % (t, self._follow_one(t, amount=amount, rotation_amount=rotation_amount,
+                                                         smooth_frames=smooth_frames)))
         self.reload()
         return lines
 
@@ -551,6 +618,9 @@ def dir_to_game_folder(cfg: dict, path: str) -> Optional[str]:
     return cfg["game_root"].rstrip("/") + "/" + rel
 
 
+IMPORT_MISMATCH_CM = 0.1  # above this an imported take is flagged as not matching its file
+
+
 def format_import(asset: str, r) -> str:
     if not getattr(r, "ok", False):
         return "%s: import failed: %s" % (asset, getattr(r, "error", None) or getattr(r, "message", None) or "unknown error")
@@ -560,6 +630,8 @@ def format_import(asset: str, r) -> str:
         text += ", worst deviation %.3f cm" % worst
         if getattr(r, "worst_joint", None):
             text += " (%s)" % r.worst_joint
+        if worst > IMPORT_MISMATCH_CM:
+            text += "  WARNING: the take does NOT match the file there (a joint the rig drives itself?)"
     secs = getattr(r, "seconds", None)
     if secs:
         text += ", %.1f s" % secs
