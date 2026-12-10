@@ -128,10 +128,33 @@ def r4_camera_sits_on_control(ctx):
     return "camera at (%.3f, %.3f, %.3f); same after reopen; misplaced camera repaired: %s" % (pos[0], pos[1], pos[2], rep["updated"])
 
 
+def r5_gate_first_frame(ctx):
+    """A gate / extra property keyed for the first time in this session: its first exported frame must not be the old value."""
+    cam = _cam_cfg()
+    camera.ensure_camera_rig(cam)
+    # as in a scene made from the rig file: saved and reopened, the key-less properties are no longer animated
+    out_scene = ctx.path_for("rig_saved_for_gates")
+    os.makedirs(os.path.dirname(out_scene), exist_ok=True)
+    assert FBApplication().FileSave(out_scene) and FBApplication().FileOpen(out_scene, False)
+    start, stop = sc.take_span(sc.find_take("Attack_01"))
+    n = stop - start + 1
+    curves = {"act_x": [0.0] * n, "cam_proc_off": [1.0] * n, "fov_kick": [2.0 + 0.01 * i for i in range(n)]}
+    camera.apply_curves("Attack_01", curves, "act", cam, start)
+    FBSystem().CurrentTake = sc.find_take("Emote_SwordPoint")
+    FBPlayerControl().Goto(sc.frame_time(5))
+    FBSystem().Scene.Evaluate()
+    out = camera.curves_for_export("Attack_01", sc.joints_of(), start, stop, "act", cam)
+    for k in ("cam_proc_off", "fov_kick"):
+        worst = max(abs(a - b) for a, b in zip(out[k], curves[k]))
+        assert worst < 1e-4, "%s first values %s, wanted %s (worst %.4f)" % (k, out[k][:3], curves[k][:3], worst)
+    return "cam_proc_off[0] %.3f, fov_kick[0] %.3f over %d frames" % (out["cam_proc_off"][0], out["fov_kick"][0], n)
+
+
 def all_tests() -> list:
     return [
         ("real:R1:first_frame", "real", r1_first_frame),
         ("real:R2:snapshot_read_only", "real", r2_snapshot_is_read_only),
         ("rig:R3:verify_hidden_hand", "rig", r3_verify_hidden_hand),
         ("rig:R4:camera_on_control", "rig", r4_camera_sits_on_control),
+        ("real:R5:gate_first_frame", "real", r5_gate_first_frame),
     ]

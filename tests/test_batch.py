@@ -385,24 +385,25 @@ def t10_pairing(ctx):
     J = {j.take.name: j for j in jobs}
     s1 = J["Swing_1P"]
     assert s1.kind == "1P" and not s1.problems and s1.pair_asset == F1_PATH + "/Swing", (s1.kind, s1.problems, s1.pair_asset)
-    w = "; ".join(J["Walk_1P"].problems)
-    assert "0-35" in w and "0-40" in w and "'Walk'" in w, "Walk_1P problems: %s" % w
-    g = "; ".join(J["Ghost_1P"].problems)
-    assert "no third-person take" in g and "'Ghost'" in g, "Ghost_1P problems: %s" % g
+    # a first-person take with another range than its third-person take, and one without any: both export
+    w, g = J["Walk_1P"], J["Ghost_1P"]
+    assert not w.problems and w.pair_asset == F1_PATH + "/Walk", (w.problems, w.pair_asset)
+    assert not g.problems and g.pair_asset is None, (g.problems, g.pair_asset)
     provider, calls = fake_curves()
     res = dict((j.take.name, r) for j, r in batch.run(cfg, data, jobs, curve_provider=provider))
-    assert calls == ["Swing_1P"], "provider calls %s" % calls
+    assert sorted(calls) == ["Ghost_1P", "Swing_1P", "Walk_1P"], "provider calls %s" % calls
     assert res["Swing"].ok and res["Swing_1P"].ok, (res["Swing"].error, res["Swing_1P"].error)
-    for n in ("Walk_1P", "Ghost_1P"):
-        assert not res[n].ok and res[n].error, n
-        assert not os.path.exists(J[n].fbx), "%s was written" % J[n].fbx
-        assert not os.path.exists(J[n].fbx + ".json")
+    for n, pair in (("Walk_1P", F1_PATH + "/Walk"), ("Ghost_1P", None)):
+        assert res[n].ok, (n, res[n].error)
+        assert os.path.isfile(J[n].fbx), "%s was not written" % J[n].fbx
+        sj = json.load(open(J[n].fbx + ".json", encoding="utf-8"))
+        assert sj["kind"] == "1P" and sj["pair_asset"] == pair, (n, sj["kind"], sj["pair_asset"])
     joints = sc.joints_of()
     side, d = check_sidecar(s1, cfg, [j.LongName for j in joints])
     assert side["pair_asset"] == F1_PATH + "/Swing" and side["camera_family"] == "act", side
     assert side["curves"] == ["act_pitch", "act_x"], side["curves"]
     want = provider(s1, joints)
-    calls.pop()
+    del calls[:]
     props = {p["name"]: p for p in d["user_props"].get(joints[0].LongName, [])}
     worst = 0.0
     for name, values in want.items():
@@ -411,10 +412,11 @@ def t10_pairing(ctx):
         worst = max([worst] + [abs(a - b) for a, b in zip(values, props[name]["values"])])
         assert len(props[name]["values"]) == len(values)
     assert worst <= 1e-4, "curve values off by %g" % worst
-    assert [i["asset"] for i in pj.load_queue(cfg) if i["asset"].endswith("_1P")] == [s1.asset]
+    assert sorted(i["asset"] for i in pj.load_queue(cfg) if i["asset"].endswith("_1P")) == sorted(
+        J[n].asset for n in ("Swing_1P", "Walk_1P", "Ghost_1P"))
     diff = sc.diff_snapshots(before, sc.snapshot())
     assert not diff, "scene changed: %s" % diff
-    return "Walk_1P: %s | Ghost_1P: %s" % (w[:110], g[:80])
+    return "Walk_1P (other range) and Ghost_1P (no 3P take) exported; pair_asset %s / %s" % (w.pair_asset, g.pair_asset)
 
 
 def t8b_partial_failures(ctx):

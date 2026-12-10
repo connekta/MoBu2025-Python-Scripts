@@ -84,18 +84,14 @@ def plan(scene_path: Optional[str] = None, only: Optional[List[str]] = None):
         except BridgeError as e:
             job.problems.append(str(e))
         if ti.kind == "1P":
+            # Owner 2026-12-10: a first-person take may stand alone or have another range than its third-person take.
+            # pair_asset is only a pointer for the game (null = no third-person clip); it never blocks the export.
             pair = by_name.get(ti.pair_name)
-            if pair is None or pair.is_header:
-                job.problems.append("first-person take %r has no third-person take %r in the scene" % (ti.name, ti.pair_name))
-            else:
-                ps, pe = sc.take_span(sc.find_take(pair.name))
-                if (ps, pe) != (job.start, job.stop):
-                    job.problems.append("first-person take %r spans %d-%d but its third-person take %r spans %d-%d; "
-                                        "they must match" % (ti.name, job.start, job.stop, pair.name, ps, pe))
+            if pair is not None and not pair.is_header and not pair.skip:
                 try:
                     job.pair_asset = sf.resolve_asset(cfg, data, pair, infos)
-                except BridgeError as e:
-                    job.problems.append("third-person take %r: %s" % (pair.name, e))
+                except BridgeError:
+                    job.pair_asset = None
         if job.fbx and _read_only(job.fbx):
             job.problems.append("target file is read-only (checked out elsewhere?): %s" % job.fbx)
         jobs.append(job)

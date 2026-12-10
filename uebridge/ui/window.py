@@ -525,8 +525,8 @@ class BridgeWindow(QtWidgets.QMainWindow):
         it.setText(0, r.name)
         it.setCheckState(0, CHECKED if r.checked else UNCHECKED)
         it.setText(1, r.tag_text)
-        it.setForeground(1, QtGui.QBrush(QtGui.QColor(RED if r.pair_problem else DIM)))
-        it.setToolTip(1, r.pair_problem or ("first-person take of %r" % r.pair_name if r.kind == "1P" else "third-person take"))
+        it.setForeground(1, QtGui.QBrush(QtGui.QColor(DIM)))
+        it.setToolTip(1, r.pair_note or ("first-person take of %r" % r.pair_name if r.kind == "1P" else "third-person take"))
         it.setText(2, r.range_text)
         if r.skip:
             it.setText(3, "skipped")

@@ -94,7 +94,8 @@ class TakeRow:
     group: str
     kind: str = "3P"
     pair_name: Optional[str] = None
-    pair_problem: Optional[str] = None
+    pair_note: Optional[str] = None  # shown as a tooltip only; a 1P take without a 3P take or with another range is allowed
+    has_pair: bool = False
     skip: bool = False
     checked: bool = False
     start: int = 0
@@ -112,7 +113,9 @@ class TakeRow:
 
     @property
     def tag_text(self) -> str:
-        return "1P  %s" % self.pair_name if self.kind == "1P" else "3P"
+        if self.kind != "1P":
+            return "3P"
+        return "1P  %s" % self.pair_name if self.has_pair else "1P"
 
 
 @dataclass
@@ -218,10 +221,13 @@ class BridgeModel:
             if ti.kind == "1P":
                 pair = by_name.get(ti.pair_name)
                 if pair is None or pair.is_header:
-                    row.pair_problem = "no third-person take %r in the scene" % ti.pair_name
-                elif spans.get(pair.name) != (row.start, row.stop):
-                    ps = spans.get(pair.name, (0, 0))
-                    row.pair_problem = "range %d-%d, its 3P take %r is %d-%d" % (row.start, row.stop, pair.name, ps[0], ps[1])
+                    row.pair_note = "first-person take on its own (no take %r in the scene)" % ti.pair_name
+                else:
+                    row.has_pair = True
+                    if spans.get(pair.name) != (row.start, row.stop):
+                        ps = spans.get(pair.name, (0, 0))
+                        row.pair_note = "first-person take of %r; range %d-%d, the third-person take is %d-%d" % (
+                            pair.name, row.start, row.stop, ps[0], ps[1])
             job = jobs_by.get(ti.name)
             if ti.skip:
                 row.problem = None

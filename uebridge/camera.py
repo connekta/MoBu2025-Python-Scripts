@@ -411,6 +411,12 @@ def curves_for_export(take_name: str, joints: list, start: int, stop: int, famil
         found = {nm: ctrl.PropertyList.Find(nm) for nm in names}
         m = FBMatrix()
         sc.preroll(start)
+        # CRITICAL: a property that became animated in this session (FileSave drops the flag of a key-less property, so
+        # every gate of a reopened scene) returns its OLD value on the first read; read once, evaluate elsewhere, then sample.
+        for p in found.values():
+            if p is not None:
+                float(p.Data)
+        sc.preroll(start)
         for f in range(int(start), int(stop) + 1):
             pc.Goto(sc.frame_time(f))
             sysm.Scene.Evaluate()

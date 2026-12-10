@@ -3,6 +3,7 @@
 Every scene test opens a COPY of its scene inside a fake project tree (test_batch.make_project / open_in_project).
 """
 import os
+import stat
 import sys
 import types
 
@@ -163,12 +164,17 @@ def ui3_problem_take(ctx):
     data = _data(scene)
     data["groups"][GROUP] = {"game_path": "/Game/Test/F1"}
     sf.save(scene, data)
+    # the take that cannot export: its target file is read-only. (Another range than the 3P take is allowed.)
+    locked = pj.asset_to_fbx(pj.load_config(root), "/Game/Test/F1/Walk_1P")
+    os.makedirs(os.path.dirname(locked), exist_ok=True)
+    open(locked, "wb").close()
+    os.chmod(locked, stat.S_IREAD)
     w = _win()
     row = w.model.rows["Walk_1P"]
-    assert row.kind == "1P" and row.pair_problem, (row.kind, row.pair_problem)
+    assert row.kind == "1P" and row.has_pair and "range" in row.pair_note, (row.kind, row.pair_note)
     it = w.take_items["Walk_1P"]
-    assert it.text(1).startswith("1P") and it.foreground(1).color().name() == uw.RED.lower(), (it.text(1),)
-    assert "must match" in it.text(3) and it.foreground(3).color().name() == uw.RED.lower(), it.text(3)
+    assert it.text(1) == "1P  Walk" and it.foreground(1).color().name() != uw.RED.lower(), (it.text(1),)
+    assert "read-only" in it.text(3) and it.foreground(3).color().name() == uw.RED.lower(), it.text(3)
     g1p = "== Attacks 1P =="
     assert list(w.group_items) == [GROUP, g1p], list(w.group_items)
     hdr = w.headers[g1p]
@@ -183,11 +189,12 @@ def ui3_problem_take(ctx):
     assert got == {"Idle": True, "Walk_1P": False}, [(l.take, l.ok, l.text) for l in lines]
     assert os.path.isfile(pj.asset_to_fbx(pj.load_config(root), "/Game/Test/F1/Idle"))
     bad = [l for l in lines if not l.ok][0]
-    assert "must match" in bad.text, bad.text
+    assert "read-only" in bad.text, bad.text
     assert w.take_items["Walk_1P"].text(4).startswith("✖"), w.take_items["Walk_1P"].text(4)
-    assert "must match" in w.take_items["Walk_1P"].toolTip(4)
+    assert "read-only" in w.take_items["Walk_1P"].toolTip(4)
+    os.chmod(locked, stat.S_IWRITE | stat.S_IREAD)
     _close(w)
-    return "1P pair problem red; Idle exported, Walk_1P refused"
+    return "problem take red (read-only target); Idle exported, Walk_1P refused; other 1P range allowed"
 
 
 def ui4_unsaved(ctx):
