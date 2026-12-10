@@ -446,6 +446,33 @@ def uir_face_tab(ctx):
     return "%s | %s | %s | %s" % (lines[0].text, reset[0].text, sel[0].text, gone[0].text)
 
 
+def uir_view(ctx):
+    """The First person tab's view button on the rig copy: on, off, and disabled without a camera.view block."""
+    from test_face import _face_project
+    from uebridge import face
+    root = _face_project(ctx)
+    open_in_project(ctx, root)
+    w = _win()
+    hide = w.model.cfg["camera"]["view"]["hide"]
+    before = [bool(face._find_any(n).Show) for n in hide]
+    assert w.fpv_btn.isEnabled() and w.fpv_btn.isCheckable() and not w.fpv_btn.isChecked(), w.fpv_btn.toolTip()
+    assert "nothing of this is exported" in w.fpv_btn.toolTip(), w.fpv_btn.toolTip()
+    assert w.fpv_status.text().startswith("First-person view: off"), w.fpv_status.text()
+    on = w.set_first_person_view(True)
+    assert on and all(l.ok for l in on), [l.text for l in on]
+    assert w.fpv_btn.isChecked() and w.fpv_status.text().startswith("First-person view: on"), w.fpv_status.text()
+    assert not any(face._find_any(n).Show for n in hide), "meshes still shown"
+    off = w.set_first_person_view(False)
+    assert off and all(l.ok for l in off) and not w.fpv_btn.isChecked(), [l.text for l in off]
+    assert [bool(face._find_any(n).Show) for n in hide] == before, "meshes not restored"
+    w.model.cfg["camera"].pop("view")
+    w._update_view()
+    assert not w.fpv_btn.isEnabled() and w.fpv_btn.toolTip() == m.NO_VIEW_BLOCK, w.fpv_btn.toolTip()
+    assert w.set_first_person_view(True) == [], "ran while disabled"
+    _close(w)
+    return "%s | %s" % (on[-2].text, off[-1].text)
+
+
 def all_tests() -> list:
     return [
         ("F1:UI1:list_folder", "F1", ui1_list_and_folder),
@@ -458,4 +485,5 @@ def all_tests() -> list:
         ("real:UIr:export", "real", uir_real_export),
         ("real:UIr:twin_follow", "real", uir_twin_follow),
         ("rig:UIr:face_tab", "rig", uir_face_tab),
+        ("rig:UIr:view", "rig", uir_view),
     ]

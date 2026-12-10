@@ -31,6 +31,8 @@ CAMERA_ATTRS = ("find_rig", "ensure_camera_rig")
 IMPORTER_ATTRS = ("import_fbx_as_take", "make_twin")
 FACE_ATTRS = ("find_face_rig", "ensure_face_rig", "remove_face_rig", "shapes_status", "reset_controls", "select_controls")
 NO_FACE_BLOCK = "This project has no face block"
+VIEW_ATTRS = ("set_first_person_view", "first_person_view_state")
+NO_VIEW_BLOCK = "This project has no camera.view block"
 
 
 # MARK: Helpers
@@ -769,6 +771,41 @@ class BridgeModel:
         if not removed:
             return [ResultLine("", True, "There is no face board in this scene")]
         return [ResultLine("", True, "Face board removed (%d objects); the shapes on the meshes stay" % len(removed))]
+
+
+    # MARK: First-person view
+
+    def has_view_block(self) -> bool:
+        return isinstance(((self.cfg or {}).get("camera") or {}).get("view"), dict)
+
+    def view_unavailable(self) -> Optional[str]:
+        """Why the first-person view switch cannot run, or None."""
+        if not self.cfg:
+            return "No project: %s" % self.error
+        if not self.has_view_block():
+            return NO_VIEW_BLOCK
+        mod, why = optional_module("view", VIEW_ATTRS)
+        return None if mod is not None else "First-person view " + why
+
+    def first_person_view_state(self) -> str:
+        why = self.view_unavailable()
+        if why:
+            return "First-person view: " + why
+        mod, _ = optional_module("view", VIEW_ATTRS)
+        return "First-person view: " + mod.first_person_view_state(self.cfg)
+
+    def set_first_person_view(self, on: bool) -> List[ResultLine]:
+        why = self.view_unavailable()
+        if why:
+            return [ResultLine("", False, why)]
+        mod, _ = optional_module("view", VIEW_ATTRS)
+        try:
+            lines = mod.set_first_person_view(self.cfg, bool(on))
+        except BridgeError as e:
+            return [ResultLine("", False, "First-person view not changed: %s" % e)]
+        except Exception:
+            return [ResultLine("", False, "First-person view failed: " + traceback.format_exc())]
+        return [ResultLine("", not l.startswith("WARNING"), l) for l in lines]
 
 
 def game_folder_to_dir(cfg: dict, folder: str) -> str:

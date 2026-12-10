@@ -18,6 +18,8 @@ SAVE_DELAY_MS = 500
 WATCH_MS = 1000
 HELP_1P = ("Key camera_CTRL. Look through Camera_1P. Takes named <name>_1P export their camera as curves; "
            "their 3P take must have the same range.")
+VIEW_TIP = ("Hides the head and the face board and shows the scene the way the player sees it. "
+            "Preview only: nothing of this is exported.")
 LINK_POLL_MS = 500
 LINK_TIMEOUT_S = 300.0      # s a background import may take before it is stopped
 SEND_TIP = "After the export, the open Unreal editor of this project imports the clips. Nothing runs in Unreal at other times."
@@ -437,6 +439,14 @@ class BridgeWindow(QtWidgets.QMainWindow):
         for b in (self.cam_btn, self.twin_btn):
             b.setMinimumHeight(28)
             lay.addWidget(b, 0, Qt.AlignmentFlag.AlignLeft)
+        self.fpv_btn = QtWidgets.QPushButton("First-person view")
+        self.fpv_btn.setCheckable(True)
+        self.fpv_btn.setMinimumHeight(28)
+        self.fpv_btn.clicked.connect(self.set_first_person_view)
+        lay.addWidget(self.fpv_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self.fpv_status = QtWidgets.QLabel()
+        self.fpv_status.setWordWrap(True)
+        lay.addWidget(self.fpv_status)
         self.follow_row = QtWidgets.QWidget()
         row = QtWidgets.QHBoxLayout(self.follow_row)
         row.setContentsMargins(0, 0, 0, 0)
@@ -663,8 +673,19 @@ class BridgeWindow(QtWidgets.QMainWindow):
                 self.follow_rot.setValue(int(round(float(key[1]) * 100)))
                 self.follow_smooth.setValue(int(key[2]))
         self.cam_status.setText(self.model.camera_status())
+        self._update_view()
         self._update_face()
         self._game_selection_changed()
+
+    def _update_view(self) -> None:
+        why = self.model.view_unavailable() if not self.model.error else self.model.error
+        self.fpv_btn.setEnabled(not why)
+        self.fpv_btn.setToolTip(why or VIEW_TIP)
+        state = self.model.first_person_view_state()
+        self.fpv_status.setText(state)
+        blocked = self.fpv_btn.blockSignals(True)
+        self.fpv_btn.setChecked(not why and state.startswith("First-person view: on"))
+        self.fpv_btn.blockSignals(blocked)
 
     def _update_face(self) -> None:
         face, face_why = m.optional_module("face", m.FACE_ATTRS)
@@ -1031,6 +1052,15 @@ class BridgeWindow(QtWidgets.QMainWindow):
                                             self.follow_rot.value() / 100.0, self.follow_smooth.value())
         self.fp_result.setText("\n".join(lines))
         self.refresh()
+        return lines
+
+    def set_first_person_view(self, on: bool) -> List:
+        if not self.fpv_btn.isEnabled():
+            return []
+        lines = self.model.set_first_person_view(on)
+        self.fp_result.setText("\n".join(l.text for l in lines))
+        self.fp_result.setStyleSheet("" if all(l.ok for l in lines) else "color: %s;" % AMBER)
+        self._update_view()
         return lines
 
     # MARK: Face

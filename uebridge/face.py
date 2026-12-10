@@ -17,7 +17,7 @@ import math
 import os
 import time
 from contextlib import contextmanager
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from uebridge import BridgeError
 from uebridge import camera
@@ -344,8 +344,46 @@ def _pupil_shapes(model, entry: dict) -> Tuple[Optional[list], str]:
 
 # MARK: Shapes
 
-def _write_shapes(model, shapes: List[Tuple[str, Dict[int, tuple]]]) -> None:
-    """Replaces every shape of the model's geometry with `shapes` (deltas in world cm, converted to local here)."""
+# Shapes other features keep on the same meshes (view.py's head-hide shape). _write_shapes replaces ALL shapes of a mesh,
+# so every writer goes through _write_planned, which adds the kept extras back and restores their values.
+# Entry: (names(cfg) -> [shape names], shapes(cfg, model, ns) -> [(name, {vertex: LOCAL offset})]); shapes returns []
+# for a mesh that does not carry them yet (update_shapes never adds an extra shape, it only keeps it).
+EXTRA_SHAPES: List[Tuple[Callable[[dict], List[str]], Callable[[dict, object, str], list]]] = []
+# Callables () -> set of model LongNames another feature keeps hidden: update_shapes' show_meshes does not show them.
+KEEP_HIDDEN: List[Callable[[], set]] = []
+_EXTRA_MODULES = ("uebridge.view",)
+
+
+def register_extra_shapes(names: Callable[[dict], List[str]], shapes: Callable[[dict, object, str], list]) -> None:
+    if not any(n is names for n, _ in EXTRA_SHAPES):
+        EXTRA_SHAPES.append((names, shapes))
+
+
+def _load_extras() -> None:
+    """Imports the modules that register extra shapes, so a writer never drops them because nobody imported them yet."""
+    import importlib
+    for name in _EXTRA_MODULES:
+        try:
+            importlib.import_module(name)
+        except ImportError:
+            pass
+
+
+def extra_shape_names(cfg: dict) -> set:
+    """Names of shapes that belong to other features (never driven by the face relation, never face curves)."""
+    _load_extras()
+    out = set()
+    for names, _ in EXTRA_SHAPES:
+        try:
+            out.update(names(cfg))
+        except Exception:  # noqa: BLE001 - a broken provider must not stop the face tools
+            pass
+    return out
+
+
+def _write_shapes(model, shapes: List[Tuple[str, Dict[int, tuple]]], local: frozenset = frozenset()) -> None:
+    """Replaces every shape of the model's geometry with `shapes` (deltas in world cm, converted to local here; shapes named
+    in `local` are already in the mesh's local space). Callers go through _write_planned (it keeps the extras)."""
     inv = _inverse(model)
     geo = model.Geometry
     # CRITICAL: without GeometryBegin/End the model's shape properties appear only after a save + reopen (run-verified).
@@ -356,20 +394,24 @@ def _write_shapes(model, shapes: List[Tuple[str, Dict[int, tuple]]]) -> None:
             idx = geo.ShapeAdd(name)
             geo.ShapeInit(idx, len(deltas), False)
             for k, (vi, d) in enumerate(sorted(deltas.items())):
-                lx, ly, lz = _to_local(inv, d)
+                lx, ly, lz = d if name in local else _to_local(inv, d)
                 geo.ShapeSetDiffPoint(idx, k, vi, FBVertex(lx, ly, lz, 0.0))
     finally:
         geo.GeometryEnd()
 
 
-def update_shapes(cfg: dict, character=None) -> List[str]:
-    """Writes the game's shapes (and the pupil preview shapes) onto the configured scene meshes. Idempotent.
-    Returns report lines; problems that leave a mesh without shapes are lines starting with WARNING."""
+def _face_block(cfg: dict) -> dict:
     face = cfg.get("face")
     if not isinstance(face, dict):
         raise BridgeError("The project config has no face block")
+    return face
+
+
+def _plan_shapes(cfg: dict, ns: str, only: Optional[set] = None) -> Tuple[dict, List[str]]:
+    """{scene mesh name: (model, [(shape, world deltas)], game file path)} + report lines. `only`: limit to these scene
+    meshes (and skip the whole-entry check for moving vertices on no scene mesh)."""
+    face = _face_block(cfg)
     root = cfg.get("root", "")
-    ns = _ns(character)
     tol = float(face.get("match_tolerance_cm", DEFAULT_TOLERANCE_CM))
     if tol >= GRID_CELL_CM:
         raise BridgeError("face.match_tolerance_cm must be below %.1f cm" % GRID_CELL_CM)
@@ -379,12 +421,15 @@ def update_shapes(cfg: dict, character=None) -> List[str]:
     planned: Dict[str, Tuple[object, list, str]] = {}  # scene mesh name -> (model, shapes, game file path)
 
     for entry in face.get("meshes") or []:
+        names = [n for n in entry.get("scene_meshes") or [] if only is None or n in only]
+        if not names:
+            continue
         path = os.path.join(mesh_dir, entry.get("file", ""))
         game = read_game_mesh(path, hint)
         fname = os.path.basename(path)
         ggrid = _Grid(game["base"])
         found_pts = []
-        for name in entry.get("scene_meshes") or []:
+        for name in names:
             model = _find_mesh(name, ns)
             if model is None:
                 lines.append("%s: not in the scene, skipped" % name)
@@ -408,7 +453,7 @@ def update_shapes(cfg: dict, character=None) -> List[str]:
             if unmatched:
                 lines.append("WARNING %s: %d vertices found no vertex of %s within %g cm"
                              % (name, unmatched, fname, tol))
-        if found_pts:
+        if found_pts and only is None:
             moving = set()
             for deltas in game["shapes"].values():
                 moving.update(deltas)
@@ -420,6 +465,8 @@ def update_shapes(cfg: dict, character=None) -> List[str]:
 
     for pp in face.get("pupil_preview") or []:
         name = pp.get("scene_mesh", "")
+        if only is not None and name not in only:
+            continue
         if name not in planned:
             model = _find_mesh(name, ns)
             if model is None:
@@ -433,13 +480,38 @@ def update_shapes(cfg: dict, character=None) -> List[str]:
             continue
         planned[name] = (model, [s for s in shapes if s[0] not in {e[0] for e in extra}] + extra, path)
         lines.append("%s: pupil preview shapes %s (%s)" % (name, ", ".join(e[0] for e in extra), why))
+    return planned, lines
 
+
+def _write_planned(cfg: dict, ns: str, planned: dict, extra: Optional[Dict[str, list]] = None) -> List[str]:
+    """Writes planned game shapes + the extras each mesh keeps (EXTRA_SHAPES) + `extra` {mesh name: [(name, local deltas)]}.
+    Game shapes are stamped (when they have a game file) and made animated; extras keep their value and animated flag."""
+    _load_extras()
+    lines: List[str] = []
+    kept_values: Dict[str, Dict[str, float]] = {}
     for name, (model, shapes, path) in planned.items():
+        ext: Dict[str, dict] = {}
+        for _names, provider in EXTRA_SHAPES:
+            try:
+                for sname, deltas in provider(cfg, model, ns) or []:
+                    ext[sname] = deltas
+            except Exception as e:  # noqa: BLE001
+                lines.append("WARNING %s: an extra shape could not be rebuilt (%s); it is dropped" % (name, e))
+        for sname, deltas in (extra or {}).get(name, []):
+            ext[sname] = deltas
+        game_names = {s[0] for s in shapes}
+        ext = {k: v for k, v in ext.items() if k not in game_names}
+        values = {}
+        for sname in ext:
+            p = model.PropertyList.Find(sname)
+            if p is not None:
+                values[sname] = float(p.Data)
+        kept_values[name] = values
         before = _shape_names(model)
-        _write_shapes(model, shapes)
+        _write_shapes(model, list(shapes) + sorted(ext.items()), frozenset(ext))
         if path:
             _set_stamp(model, _stamp(path, len(shapes)))
-        after = [s[0] for s in shapes]
+        after = [s[0] for s in shapes] + sorted(ext)
         lines.append("%s: %s" % (name, "same %d shapes as before" % len(after) if before == after
                                  else "was %d shapes, now %d" % (len(before), len(after))))
     FBSystem().Scene.Evaluate()
@@ -451,16 +523,55 @@ def update_shapes(cfg: dict, character=None) -> List[str]:
                 missing.append(sname)
             elif not p.IsAnimated():
                 p.SetAnimated(True)  # a relation constraint can only drive an animated property
+        for sname, v in kept_values[name].items():
+            p = model.PropertyList.Find(sname)
+            if p is None:
+                missing.append(sname)
+            else:
+                p.Data = v
         if missing:
             lines.append("WARNING %s: no property for shapes %s" % (name, ", ".join(missing)))
+    return lines
 
+
+def update_shapes(cfg: dict, character=None) -> List[str]:
+    """Writes the game's shapes (and the pupil preview shapes) onto the configured scene meshes. Idempotent; shapes of other
+    features (EXTRA_SHAPES) on those meshes are kept with their values.
+    Returns report lines; problems that leave a mesh without shapes are lines starting with WARNING."""
+    face = _face_block(cfg)
+    ns = _ns(character)
+    planned, lines = _plan_shapes(cfg, ns)
+    lines += _write_planned(cfg, ns, planned)
+
+    kept_hidden = set()
+    for fn in KEEP_HIDDEN:
+        try:
+            kept_hidden.update(fn())
+        except Exception:  # noqa: BLE001
+            pass
     for key, show in (("show_meshes", True), ("hide_meshes", False)):
         for name in face.get(key) or []:
             m = _find_any(name, ns)
             if m is not None and bool(m.Show) != show:
+                if show and m.LongName in kept_hidden:
+                    lines.append("%s: kept hidden (first-person view is on)" % name)
+                    continue
                 m.Show = show
                 lines.append("%s: %s" % (name, "shown" if show else "hidden"))
     return lines
+
+
+def rewrite_mesh_shapes(cfg: dict, model, ns: str = "", extra: Optional[list] = None) -> List[str]:
+    """Rewrites one mesh's shapes without losing any: its game shapes (only when update_shapes wrote them before; recomputed
+    the same way and stamped again, so shapes_status does not change), the extras it keeps and `extra` [(name, local
+    deltas)]. Raises BridgeError when its game shapes cannot be rebuilt (the write would delete them)."""
+    planned: dict = {}
+    lines: List[str] = []
+    if _get_stamp(model) and isinstance(cfg.get("face"), dict):
+        planned, lines = _plan_shapes(cfg, ns, only={model.Name})
+    if model.Name not in planned:
+        planned = {model.Name: (model, [], "")}
+    return lines + _write_planned(cfg, ns, planned, {model.Name: list(extra or [])})
 
 
 def shapes_status(cfg: dict, character=None) -> List[str]:
@@ -1044,9 +1155,10 @@ def _build_relation(spec: dict, cfg: dict, n: dict, ns: str, root, rep: Dict[str
         return with_alias(shape) if shape in ranges else 0.0
 
     meshes = _shaped_meshes(cfg, ns)
+    others = extra_shape_names(cfg)  # another feature's shapes: neither driven nor set to 0 here
     driven = 0
     for mesh in meshes:
-        shapes = _shape_names(mesh)
+        shapes = [s for s in _shape_names(mesh) if s not in others]
         have = set(shapes)
         dst = rel.ConstrainObject(mesh)
         ex.place(dst, "receiver")
